@@ -1541,3 +1541,326 @@ class ProviderRefModel(BaseModel):
     created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
 
     __table_args__ = (Index("ix_provider_refs_project_id_created_at", project_id, created_at),)
+
+
+class EndpointSlotModel(BaseModel):
+    __tablename__ = "endpoint_slots"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    project: Mapped["ProjectModel"] = relationship()
+    gateway_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("gateways.id", ondelete="SET NULL"), nullable=True
+    )
+    hostname: Mapped[str] = mapped_column(String(255), unique=True)
+    pool: Mapped[str] = mapped_column(String(100), default="default")
+    state: Mapped[str] = mapped_column(String(32), default="available")
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    route_revision: Mapped[int] = mapped_column(Integer, default=0)
+    auth_epoch: Mapped[int] = mapped_column(Integer, default=0)
+    owner_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    owner_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    owner_job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    replica_group: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    replica_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    desired_target: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    desired_action: Mapped[str] = mapped_column(String(32), default="remove")
+    drain_deadline_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    quarantine_until: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    reserved_until: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+    __table_args__ = (
+        Index("ix_endpoint_slots_project_state", project_id, state),
+        Index("ix_endpoint_slots_pool_state", pool, state),
+        Index("ix_endpoint_slots_owner_run", owner_run_id),
+    )
+
+
+class EndpointBindingModel(BaseModel):
+    __tablename__ = "endpoint_bindings"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    endpoint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("endpoint_slots.id", ondelete="CASCADE")
+    )
+    generation: Mapped[int] = mapped_column(Integer)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUIDType(binary=False))
+    run_id: Mapped[uuid.UUID] = mapped_column(UUIDType(binary=False))
+    job_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUIDType(binary=False), nullable=True)
+    replica_group: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    replica_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    bound_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    released_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    release_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    __table_args__ = (Index("ix_endpoint_bindings_endpoint_gen", endpoint_id, generation),)
+
+
+class EndpointRouteAckModel(BaseModel):
+    __tablename__ = "endpoint_route_acks"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    endpoint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("endpoint_slots.id", ondelete="CASCADE")
+    )
+    gateway_replica_id: Mapped[uuid.UUID] = mapped_column(UUIDType(binary=False))
+    gateway_boot_id: Mapped[uuid.UUID] = mapped_column(UUIDType(binary=False))
+    generation: Mapped[int] = mapped_column(Integer)
+    route_revision: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(32))
+    route_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    active_connections: Mapped[int] = mapped_column(Integer, default=0)
+    acked_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+    __table_args__ = (
+        Index(
+            "ix_endpoint_route_acks_lookup",
+            endpoint_id,
+            generation,
+            route_revision,
+            gateway_replica_id,
+        ),
+    )
+
+
+class EndpointIdempotencyModel(BaseModel):
+    __tablename__ = "endpoint_idempotency"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    idempotency_key: Mapped[str] = mapped_column(String(255))
+    request_hash: Mapped[str] = mapped_column(String(128))
+    response_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    expires_at: Mapped[datetime] = mapped_column(NaiveDateTime)
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "idempotency_key", name="uq_endpoint_idempotency"),
+    )
+
+
+# --- Direct-Origin Endpoint Controller (exact DNS + host Caddy) ---
+
+
+class DirectOriginMachineModel(BaseModel):
+    __tablename__ = "direct_origin_machines"
+
+    machine_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(64))
+    public_ipv4: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    public_ipv6: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    ingress_type: Mapped[str] = mapped_column(String(32), default="caddy")
+    direct_origin_capable: Mapped[bool] = mapped_column(Boolean, default=False)
+    capabilities_json: Mapped[str] = mapped_column(Text, default="{}")
+    agent_token_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    last_agent_heartbeat: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+
+class DirectEndpointModel(BaseModel):
+    __tablename__ = "direct_endpoints"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    hostname: Mapped[str] = mapped_column(String(255), unique=True)
+    state: Mapped[str] = mapped_column(String(32), default="available")
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    route_revision: Mapped[int] = mapped_column(Integer, default=0)
+    deployment_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    owner_kind: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    owner_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    owner_job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    owner_replica_num: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    owner_child_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    machine_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("direct_origin_machines.machine_id", ondelete="SET NULL"), nullable=True
+    )
+    origin_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    private_http_target: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    auth_policy: Mapped[str] = mapped_column(String(32), default="application")
+    readiness_path: Mapped[str] = mapped_column(String(255), default="/healthz")
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    quarantine_until: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    assigned_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    released_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+    __table_args__ = (
+        Index("ix_direct_endpoints_project_state", project_id, state),
+        Index("ix_direct_endpoints_owner_run", owner_run_id),
+        Index("ix_direct_endpoints_machine", machine_id),
+    )
+
+
+class DirectEndpointDnsModel(BaseModel):
+    __tablename__ = "direct_endpoint_dns"
+
+    endpoint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("direct_endpoints.id", ondelete="CASCADE"), primary_key=True
+    )
+    cloudflare_zone_id: Mapped[str] = mapped_column(String(64))
+    cloudflare_record_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    record_type: Mapped[str] = mapped_column(String(8), default="A")
+    desired_origin_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    observed_origin_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    desired_generation: Mapped[int] = mapped_column(Integer, default=0)
+    sync_status: Mapped[str] = mapped_column(String(32), default="pending")
+    last_synced_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class DirectEndpointHostRouteModel(BaseModel):
+    __tablename__ = "direct_endpoint_host_routes"
+
+    endpoint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("direct_endpoints.id", ondelete="CASCADE"), primary_key=True
+    )
+    machine_id: Mapped[str] = mapped_column(String(255))
+    hostname: Mapped[str] = mapped_column(String(255))
+    private_target: Mapped[str] = mapped_column(String(512))
+    generation: Mapped[int] = mapped_column(Integer)
+    route_revision: Mapped[int] = mapped_column(Integer)
+    desired_state: Mapped[str] = mapped_column(String(32), default="upsert")
+    observed_state: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    agent_boot_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    acknowledged_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+
+
+class DirectEndpointHealthCurrentModel(BaseModel):
+    __tablename__ = "direct_endpoint_health_current"
+
+    endpoint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("direct_endpoints.id", ondelete="CASCADE"), primary_key=True
+    )
+    check_type: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), default="unknown")
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    last_http_status: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    last_latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    last_checked_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    last_healthy_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+
+
+class DirectEndpointHealthHistoryModel(BaseModel):
+    __tablename__ = "direct_endpoint_health_history"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    endpoint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("direct_endpoints.id", ondelete="CASCADE")
+    )
+    generation: Mapped[int] = mapped_column(Integer)
+    checked_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    check_type: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32))
+    http_status: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        Index("ix_direct_endpoint_health_history_ep_time", endpoint_id, checked_at),
+    )
+
+
+class DirectEndpointOperationModel(BaseModel):
+    __tablename__ = "direct_endpoint_operations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    endpoint_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("direct_endpoints.id", ondelete="SET NULL"), nullable=True
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    stage: Mapped[str] = mapped_column(String(64))
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+
+class DirectEndpointIdempotencyModel(BaseModel):
+    __tablename__ = "direct_endpoint_idempotency"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    idempotency_key: Mapped[str] = mapped_column(String(255))
+    request_hash: Mapped[str] = mapped_column(String(128))
+    response_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    expires_at: Mapped[datetime] = mapped_column(NaiveDateTime)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "idempotency_key", name="uq_direct_endpoint_idempotency"
+        ),
+    )
+
+
+class DirectEndpointAuditEventModel(BaseModel):
+    __tablename__ = "direct_endpoint_audit_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    endpoint_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    event_type: Mapped[str] = mapped_column(String(64))
+    message: Mapped[str] = mapped_column(Text)
+    details_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+    __table_args__ = (Index("ix_direct_endpoint_audit_project_time", project_id, created_at),)
+
+
+class DirectEndpointBindingHistoryModel(BaseModel):
+    __tablename__ = "direct_endpoint_binding_history"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    endpoint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("direct_endpoints.id", ondelete="CASCADE")
+    )
+    generation: Mapped[int] = mapped_column(Integer)
+    route_revision: Mapped[int] = mapped_column(Integer)
+    machine_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    private_http_target: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    owner_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    owner_job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True
+    )
+    bound_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    released_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    release_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)

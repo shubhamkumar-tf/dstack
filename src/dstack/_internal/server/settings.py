@@ -252,3 +252,51 @@ ORPHAN_CLEANUP_ENROLLMENT_INTERVAL_SECONDS = environ.get_int(
     "DSTACK_SERVER_ORPHAN_CLEANUP_ENROLLMENT_INTERVAL_SECONDS", default=600
 )
 """Internal, e.g. for e2e tests"""
+
+# Endpoint Controller (per-container static URLs via Cloudflare wildcard + gateway).
+# Off by default so upstream service behavior is unchanged until enabled.
+ENDPOINTS_ENABLED = os.getenv("DSTACK_SERVER_ENDPOINTS_ENABLED") is not None
+ENDPOINT_DOMAIN = os.getenv("DSTACK_ENDPOINT_DOMAIN") or None
+CF_ZONE_ID = os.getenv("DSTACK_CF_ZONE_ID") or None
+CF_API_TOKEN = os.getenv("DSTACK_CF_API_TOKEN") or None
+ENDPOINT_QUARANTINE_SECONDS = environ.get_int(
+    "DSTACK_ENDPOINT_QUARANTINE_SECONDS", default=600
+)
+ENDPOINT_RESERVATION_SECONDS = environ.get_int(
+    "DSTACK_ENDPOINT_RESERVATION_SECONDS", default=600
+)
+ENDPOINT_RECOVERY_GRACE_SECONDS = environ.get_int(
+    "DSTACK_ENDPOINT_RECOVERY_GRACE_SECONDS", default=180
+)
+
+# Direct-Origin Endpoint Controller (exact Cloudflare DNS + host Caddy).
+# Parallel to ENDPOINTS_ENABLED; off by default. Requires PostgreSQL.
+DIRECT_ORIGINS_ENABLED = os.getenv("DSTACK_DIRECT_ORIGINS_ENABLED") is not None
+DIRECT_ORIGIN_DOMAIN = os.getenv("DSTACK_DIRECT_ORIGIN_DOMAIN") or ENDPOINT_DOMAIN
+DIRECT_ORIGIN_DNS_SOFT_LIMIT = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_DNS_SOFT_LIMIT", default=150
+)
+DIRECT_ORIGIN_HEALTH_LOCAL_INTERVAL_SECONDS = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_HEALTH_LOCAL_INTERVAL_SECONDS", default=30
+)
+DIRECT_ORIGIN_HEALTH_PUBLIC_INTERVAL_SECONDS = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_HEALTH_PUBLIC_INTERVAL_SECONDS", default=60
+)
+DIRECT_ORIGIN_HEALTH_TIMEOUT_SECONDS = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_HEALTH_TIMEOUT_SECONDS", default=5
+)
+DIRECT_ORIGIN_HEALTH_FAILURE_THRESHOLD = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_HEALTH_FAILURE_THRESHOLD", default=3
+)
+DIRECT_ORIGIN_QUARANTINE_SECONDS = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_QUARANTINE_SECONDS", default=600
+)
+# Host agent control URL template (SSH tunnel / local agent). Override per machine later.
+DIRECT_ORIGIN_HOST_AGENT_BASE_URL = os.getenv(
+    "DSTACK_DIRECT_ORIGIN_HOST_AGENT_BASE_URL", "http://127.0.0.1:7420"
+)
+# Cloudflare credentials reused from legacy endpoint controller when unset.
+DIRECT_ORIGIN_CF_ZONE_ID = os.getenv("DSTACK_DIRECT_ORIGIN_CF_ZONE_ID") or CF_ZONE_ID
+DIRECT_ORIGIN_CF_API_TOKEN = os.getenv("DSTACK_DIRECT_ORIGIN_CF_API_TOKEN") or CF_API_TOKEN
+DIRECT_ORIGIN_PUBLIC_HEALTH_TIMEOUT = float(DIRECT_ORIGIN_HEALTH_TIMEOUT_SECONDS)
+
