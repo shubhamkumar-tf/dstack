@@ -1663,13 +1663,36 @@ class DirectOriginMachineModel(BaseModel):
     __tablename__ = "direct_origin_machines"
 
     machine_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    project_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     provider: Mapped[str] = mapped_column(String(64))
     public_ipv4: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     public_ipv6: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     ingress_type: Mapped[str] = mapped_column(String(32), default="caddy")
     direct_origin_capable: Mapped[bool] = mapped_column(Boolean, default=False)
     capabilities_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(32), default="saved")
+    ssh_user: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    ssh_port: Mapped[int] = mapped_column(Integer, default=22)
+    ssh_private_key_encrypted: Mapped[Optional[DecryptedString]] = mapped_column(
+        EncryptedString(20000), nullable=True
+    )
+    ssh_fingerprint: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    ssh_last_ok_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    ssh_last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    prepare_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    prepare_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    prepared_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
     agent_token_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    agent_token_encrypted: Mapped[Optional[DecryptedString]] = mapped_column(
+        EncryptedString(512), nullable=True
+    )
+    agent_local_port: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    agent_base_url: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    control_tunnel_status: Mapped[str] = mapped_column(String(32), default="down")
+    origin_ca_cert_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    origin_ca_expires_on: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
     last_agent_heartbeat: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
     updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)

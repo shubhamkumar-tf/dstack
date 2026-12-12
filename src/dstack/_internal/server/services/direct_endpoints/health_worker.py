@@ -16,6 +16,7 @@ from dstack._internal.server.models import (
     DirectEndpointHealthCurrentModel,
     DirectEndpointHealthHistoryModel,
     DirectEndpointModel,
+    DirectOriginMachineModel,
 )
 from dstack._internal.server.services.direct_endpoints.health import (
     check_local_via_agent,
@@ -139,7 +140,6 @@ async def run_local_health_pass(limit: int = 50) -> int:
     if not settings.DIRECT_ORIGINS_ENABLED or not is_db_postgres():
         return 0
     checked = 0
-    agent_url = settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
     async with get_session_ctx() as session:
         result = await session.execute(
             select(DirectEndpointModel)
@@ -155,8 +155,19 @@ async def run_local_health_pass(limit: int = 50) -> int:
             .limit(limit)
         )
         endpoints = list(result.scalars().all())
+        machine_urls: dict[str, str] = {}
+        for ep in endpoints:
+            if not ep.machine_id or ep.machine_id in machine_urls:
+                continue
+            machine = await session.get(DirectOriginMachineModel, ep.machine_id)
+            if machine and machine.agent_base_url:
+                machine_urls[ep.machine_id] = machine.agent_base_url
 
     for ep in endpoints:
+        agent_url = (
+            machine_urls.get(ep.machine_id or "")
+            or settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
+        )
         ok, err = await check_local_via_agent(
             agent_url, ep.hostname, path=ep.readiness_path or "/healthz"
         )

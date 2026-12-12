@@ -193,6 +193,65 @@ class TransferDirectEndpointRequest(CoreModel):
     new_private_http_target: str
 
 
+class DirectOriginMachineStatus(str, Enum):
+    SAVED = "saved"
+    SSH_OK = "ssh_ok"
+    SSH_FAILED = "ssh_failed"
+    PREPARING = "preparing"
+    READY = "ready"
+    FAILED = "failed"
+
+
+class DirectOriginMachineCreateRequest(CoreModel):
+    ip: str
+    ssh_user: str
+    ssh_private_key: str
+    ssh_port: Annotated[int, Field(ge=1, le=65535)] = 22
+    save_only: bool = True
+
+
+class DirectOriginMachineInfo(CoreModel):
+    machine_id: str
+    project_name: Optional[str] = None
+    ip: Optional[str] = None
+    ssh_user: Optional[str] = None
+    ssh_port: int = 22
+    ssh_fingerprint: Optional[str] = None
+    status: DirectOriginMachineStatus = DirectOriginMachineStatus.SAVED
+    ssh_ok: Optional[bool] = None
+    ssh_error: Optional[str] = None
+    prepare_status: Optional[str] = None
+    prepare_error: Optional[str] = None
+    direct_origin_capable: bool = False
+    control_tunnel: str = "down"
+    agent_base_url: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    prepared_at: Optional[datetime] = None
+
+
+class DirectOriginMachineSaveResponse(CoreModel):
+    machine_id: str
+    status: DirectOriginMachineStatus
+    ssh_ok: Optional[bool] = None
+    ssh_error: Optional[str] = None
+
+
+class DirectOriginMachineConnectResponse(CoreModel):
+    connected: bool
+    status: DirectOriginMachineStatus
+    control_tunnel: str = "down"
+    ssh_error: Optional[str] = None
+
+
+class DirectOriginMachinePrepareResponse(CoreModel):
+    ready: bool
+    status: DirectOriginMachineStatus
+    control_tunnel: str = "down"
+    prepare_error: Optional[str] = None
+    agent_base_url: Optional[str] = None
+
+
 class HostAgentUpsertRouteRequest(CoreModel):
     hostname: str
     private_target: str

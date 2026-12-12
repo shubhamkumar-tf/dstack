@@ -123,9 +123,22 @@ async def activate_bound_endpoint(
     readiness_path = ep.readiness_path or "/healthz"
 
     # --- network: host route (outside fencing lock) ---
-    agent = agent_client or HostAgentClient(
-        agent_base_url or settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
-    )
+    resolved_url = agent_base_url
+    resolved_client = agent_client
+    if resolved_client is None:
+        from dstack._internal.server.services.direct_endpoints.machines import (
+            resolve_agent_client_for_machine,
+        )
+
+        if ep.machine_id:
+            resolved_client, resolved_url = await resolve_agent_client_for_machine(
+                session, ep.machine_id
+            )
+        if resolved_client is None:
+            resolved_client = HostAgentClient(
+                resolved_url or settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
+            )
+    agent = resolved_client
     try:
         ack = await apply_host_route(
             agent=agent,

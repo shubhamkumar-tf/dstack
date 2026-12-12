@@ -23,35 +23,63 @@ DSTACK_DATABASE_URL=postgresql+asyncpg://dstack:dstack@127.0.0.1:5432/dstack
 DSTACK_DIRECT_ORIGINS_ENABLED=1
 DSTACK_DIRECT_ORIGIN_DOMAIN=winsli.com
 DSTACK_CF_ZONE_ID=...
-DSTACK_CF_API_TOKEN=...   # Zone DNS Edit
+DSTACK_CF_API_TOKEN=...   # Zone DNS Edit + SSL and Certificates Edit + Zone Settings Edit
 # DSTACK_DIRECT_ORIGIN_DNS_SOFT_LIMIT=150
+# DSTACK_DIRECT_ORIGIN_TUNNEL_PORT_START=19000
+# DSTACK_DIRECT_ORIGIN_TUNNEL_PORT_END=19999
 ```
 
 3. SQLite is **rejected** for allocate/bind Direct-Origin APIs.
 
-## Host prep (E2E)
+## Machines API (autonomous host onboarding)
+
+Prefer this over laptop SSH / `prepare_node.sh` for production BYO VMs.
+
+Base path: `/api/project/{project}/direct_origin/machines`
+
+| Method | Path | Behavior |
+|--------|------|----------|
+| `POST` | `/` | Save IP + SSH user + PEM. `save_only=true` → DB only. `save_only=false` → also SSH probe. Returns `machine_id`. |
+| `POST` | `/{machine_id}/connect` | SSH probe using stored PEM; refresh control tunnel if already prepared. |
+| `POST` | `/{machine_id}/prepare` | Install Docker, Caddy, Origin CA, host-agent; open server SSH local-forward to `127.0.0.1:7420`; set zone SSL to **strict**. |
+| `GET` | `/`, `/{machine_id}` | Status (`saved` / `ssh_ok` / `ready` / …). **Never returns PEM.** |
+| `DELETE` | `/{machine_id}` | Drop row + close control tunnel. |
+
+Example:
 
 ```bash
-../e2e/prepare_node.sh   # Docker, Caddy dirs, Origin CA note, whoami image
+# 1) Save credentials only
+curl -sS -X POST "$DSTACK_URL/api/project/main/direct_origin/machines" \
+  -H "Authorization: Bearer $DSTACK_TOKEN" -H "Content-Type: application/json" \
+  -d "{\"ip\":\"1.2.3.4\",\"ssh_user\":\"root\",\"ssh_private_key\":$(jq -Rs . < e2e.pem),\"save_only\":true}"
+
+# 2) Probe SSH
+curl -sS -X POST "$DSTACK_URL/api/project/main/direct_origin/machines/$MACHINE_ID/connect" \
+  -H "Authorization: Bearer $DSTACK_TOKEN"
+
+# 3) Full prepare (Docker/Caddy/agent/TLS + control tunnel)
+curl -sS -X POST "$DSTACK_URL/api/project/main/direct_origin/machines/$MACHINE_ID/prepare" \
+  -H "Authorization: Bearer $DSTACK_TOKEN"
 ```
 
-Install Cloudflare **Origin CA** cert/key on the VM:
+After `prepare`, the server reaches host-agent via an **in-process SSH local-forward** (no laptop `ssh -L`). Deploy / public URL allocation remains a **separate** API that targets a `ready` machine.
+
+## Host prep (manual / E2E fallback)
+
+```bash
+../e2e/prepare_node.sh   # Docker, Caddy dirs, whoami image (offline debug)
+```
+
+Manual Origin CA paths (if not using `/prepare`):
 
 ```text
 /etc/caddy/certs/origin.pem
 /etc/caddy/certs/origin.key
 ```
 
-Cloudflare SSL/TLS mode: **Full (strict)**.
+Cloudflare SSL/TLS mode: **Full (strict)** (also set by `/prepare` via API).
 
-Start host agent (after `uv sync` / package available on host, or copy module):
-
-```bash
-sudo systemctl enable --now dstack-host-agent
-# listens on 127.0.0.1:7420 only
-```
-
-SSH fleets: when `DSTACK_DIRECT_ORIGINS_ENABLED` is set on the server, deploy installs the agent unit alongside shim. Cloud user-data (AWS/Azure/GCP) includes the same install commands when that env is present at provision time.
+SSH fleets: when `DSTACK_DIRECT_ORIGINS_ENABLED` is set, fleet SSH deploy installs host-agent (failure fails the deploy). Cloud user-data includes the same install commands when that env is present at provision time.
 
 ## Service YAML
 
@@ -99,7 +127,9 @@ Recovery **never releases** hostname ownership. History retained 7 days (`direct
 
 ## APIs
 
-Project-scoped under `/api/project/{project}/direct_endpoints/`:
+**Machines** under `/api/project/{project}/direct_origin/machines` — see above.
+
+**Endpoints** under `/api/project/{project}/direct_endpoints/`:
 
 `allocate`, `bind`, `get`, `list`, `release`, `force_release`, `reconcile`, `health/current`, `health/history`, `transfer`
 

@@ -133,11 +133,14 @@ async def bind_direct_endpoint(
     if machine is None:
         machine = DirectOriginMachineModel(
             machine_id=machine_id,
+            project_id=project.id,
             provider="unknown",
             public_ipv4=origin_ip,
             ingress_type="caddy",
             direct_origin_capable=True,
             capabilities_json="{}",
+            status="ready",
+            control_tunnel_status="down",
         )
         session.add(machine)
         await session.flush()  # insert parent before FK update on direct_endpoints

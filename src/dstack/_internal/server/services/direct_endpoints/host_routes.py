@@ -113,17 +113,25 @@ class HostAgentClient:
         return resp.json()
 
 
-def agent_base_url_for_machine(public_ip: Optional[str], port: int = 7420) -> str:
-    """Default agent listen is 127.0.0.1; remote access uses SSH tunnel.
+def agent_base_url_for_machine(
+    public_ip: Optional[str] = None,
+    port: int = 7420,
+    *,
+    agent_base_url: Optional[str] = None,
+    agent_local_port: Optional[int] = None,
+) -> str:
+    """Resolve host-agent URL.
 
-    For POC/E2E with SSH local-forward, callers pass localhost.
-    Cloud VMs may expose agent only via reverse channel — use localhost + tunnel.
+    Prefer an explicit per-machine tunnel URL / local port from Direct-Origin
+    machine onboarding. Fall back to loopback (global POC tunnel).
     """
-    host = public_ip or "127.0.0.1"
-    # Prefer loopback; SSH deploy installs agent on 127.0.0.1:10999
-    if host not in ("127.0.0.1", "localhost"):
+    if agent_base_url:
+        return agent_base_url.rstrip("/")
+    if agent_local_port:
+        return f"http://127.0.0.1:{agent_local_port}"
+    if public_ip and public_ip not in ("127.0.0.1", "localhost"):
         logger.debug(
-            "Agent URL for remote IP %s — ensure SSH tunnel or authenticated channel",
-            host,
+            "Agent URL for remote IP %s — use Machines prepare/connect tunnel",
+            public_ip,
         )
     return f"http://127.0.0.1:{port}"

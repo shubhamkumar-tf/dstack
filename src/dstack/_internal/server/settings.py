@@ -295,6 +295,14 @@ DIRECT_ORIGIN_QUARANTINE_SECONDS = environ.get_int(
 DIRECT_ORIGIN_HOST_AGENT_BASE_URL = os.getenv(
     "DSTACK_DIRECT_ORIGIN_HOST_AGENT_BASE_URL", "http://127.0.0.1:7420"
 )
+# Local port range for per-machine SSH local-forwards to host-agent :7420
+DIRECT_ORIGIN_TUNNEL_PORT_START = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_TUNNEL_PORT_START", default=19000
+)
+DIRECT_ORIGIN_TUNNEL_PORT_END = environ.get_int(
+    "DSTACK_DIRECT_ORIGIN_TUNNEL_PORT_END", default=19999
+)
+DIRECT_ORIGIN_SSL_MODE_ENSURED = os.getenv("DSTACK_DIRECT_ORIGIN_SSL_MODE_ENSURED") is not None
 # Cloudflare credentials reused from legacy endpoint controller when unset.
 DIRECT_ORIGIN_CF_ZONE_ID = os.getenv("DSTACK_DIRECT_ORIGIN_CF_ZONE_ID") or CF_ZONE_ID
 DIRECT_ORIGIN_CF_API_TOKEN = os.getenv("DSTACK_DIRECT_ORIGIN_CF_API_TOKEN") or CF_API_TOKEN
