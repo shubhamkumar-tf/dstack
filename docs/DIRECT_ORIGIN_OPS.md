@@ -41,7 +41,7 @@ Base path: `/api/project/{project}/direct_origin/machines`
 |--------|------|----------|
 | `POST` | `/` | Save IP + SSH user + PEM. `save_only=true` → DB only. `save_only=false` → also SSH probe. Returns `machine_id`. |
 | `POST` | `/{machine_id}/connect` | SSH probe using stored PEM; refresh control tunnel if already prepared. |
-| `POST` | `/{machine_id}/prepare` | Install Docker, Caddy, Origin CA, host-agent; open server SSH local-forward to `127.0.0.1:7420`; set zone SSL to **strict**. |
+| `POST` | `/{machine_id}/prepare` | Install Docker, Caddy, Origin CA, host-agent; open server SSH local-forward to `127.0.0.1:7420`; set zone SSL to **strict**. If the CF token cannot create Origin CA (needs SSL and Certificates Edit), reuses existing `/etc/caddy/certs/origin.{pem,key}` on the host. |
 | `GET` | `/`, `/{machine_id}` | Status (`saved` / `ssh_ok` / `ready` / …). **Never returns PEM.** |
 | `DELETE` | `/{machine_id}` | Drop row + close control tunnel. |
 

@@ -198,6 +198,62 @@ async def test_prepare_success_marks_ready():
     assert result.agent_base_url == "http://127.0.0.1:19101"
 
 
+@pytest.mark.asyncio
+async def test_prepare_reuses_host_origin_ca_when_cf_create_fails():
+    from dstack._internal.server.services.direct_endpoints import machines as machines_mod
+
+    session = AsyncMock()
+    project = _project()
+    machine = _machine(project_id=project.id)
+
+    tls = MagicMock()
+    tls.create_origin_certificate = AsyncMock(
+        side_effect=Exception("User is not authorized to perform this action")
+    )
+    tls.ensure_ssl_strict = AsyncMock(return_value="strict")
+
+    tunnel_mgr = MagicMock()
+    tunnel_mgr.ensure_tunnel.return_value = (19102, "http://127.0.0.1:19102")
+    tunnel_mgr.close_tunnel = MagicMock()
+
+    agent = MagicMock()
+    agent.heartbeat = AsyncMock(return_value={"ok": True})
+
+    ssh_cm = MagicMock()
+    ssh_cm.__enter__.return_value = MagicMock()
+    ssh_cm.__exit__.return_value = False
+
+    def _exec_remote(_client, script, **_kwargs):
+        if "ORIGIN_CA_OK" in script or "origin.pem" in script:
+            return "ORIGIN_CA_OK\n", ""
+        return "", ""
+
+    with patch.object(
+        machines_mod, "get_machine", AsyncMock(return_value=machine)
+    ), patch.object(machines_mod, "_get_pem", return_value="KEY"), patch.object(
+        machines_mod, "CloudflareTlsClient", return_value=tls
+    ), patch.object(
+        machines_mod, "get_control_tunnel_manager", return_value=tunnel_mgr
+    ), patch.object(
+        machines_mod, "HostAgentClient", return_value=agent
+    ), patch.object(
+        machines_mod, "open_machine_ssh", return_value=ssh_cm
+    ), patch.object(
+        machines_mod, "get_host_agent_package_files", return_value={"dstack/__init__.py": ""}
+    ), patch.object(
+        machines_mod, "upload_text"
+    ), patch.object(
+        machines_mod, "exec_remote", side_effect=_exec_remote
+    ), patch.object(
+        machines_mod, "get_full_prepare_script", return_value="true"
+    ):
+        result = await machines_mod.prepare_machine(session, project, machine.machine_id)
+
+    assert result.ready is True
+    assert result.status == DirectOriginMachineStatus.READY
+    assert result.agent_base_url == "http://127.0.0.1:19102"
+
+
 def test_install_commands_include_docker_and_caddy():
     from dstack._internal.host_agent.install import get_host_agent_install_commands
 

@@ -301,18 +301,53 @@ async def prepare_machine(
     agent_base_url: Optional[str] = None
 
     try:
-        # Origin CA (network) before SSH install so certs can be uploaded
+        # Origin CA before SSH install so new certs can be uploaded. If the
+        # Cloudflare token lacks SSL/Certificates Edit (common for DNS-only
+        # tokens), reuse certs already on the host when present.
         tls = CloudflareTlsClient()
-        # v1: issue a wildcard Origin CA per prepare (key not stored server-side).
-        created = await tls.create_origin_certificate()
-        cert_id = created["id"]
-        cert_pem = created["certificate"]
-        key_pem = created["private_key"]
-        expires = tls.parse_expires_on(created.get("expires_on"))
+        cert_id: Optional[str] = None
+        cert_pem: Optional[str] = None
+        key_pem: Optional[str] = None
+        expires = None
+        reuse_host_origin_ca = False
+        try:
+            created = await tls.create_origin_certificate()
+            cert_id = created["id"]
+            cert_pem = created["certificate"]
+            key_pem = created["private_key"]
+            expires = tls.parse_expires_on(created.get("expires_on"))
+        except Exception as e:
+            logger.warning(
+                "Origin CA create failed for machine %s (%s); will try host certs",
+                machine_id,
+                e,
+            )
+            reuse_host_origin_ca = True
 
         with open_machine_ssh(
             host=host, port=port, user=user, private_key_pem=pem
         ) as client:
+            if reuse_host_origin_ca:
+                out, _ = exec_remote(
+                    client,
+                    f"test -s {HOST_AGENT_CADDY_DIR}/certs/origin.pem && "
+                    f"test -s {HOST_AGENT_CADDY_DIR}/certs/origin.key && "
+                    f"echo ORIGIN_CA_OK",
+                    timeout=30,
+                )
+                if "ORIGIN_CA_OK" not in out:
+                    raise DirectOriginError(
+                        "Cloudflare Origin CA create failed and host has no "
+                        f"{HOST_AGENT_CADDY_DIR}/certs/origin.pem+.key. "
+                        "Grant the API token SSL and Certificates Edit, or "
+                        "install Origin CA files on the host first."
+                    )
+                logger.info(
+                    "Reusing existing Origin CA files on %s for machine %s",
+                    host,
+                    machine_id,
+                )
+
             # Upload host-agent package
             for rel, body in get_host_agent_package_files().items():
                 remote = f"{HOST_AGENT_OPT_DIR}/src/{rel}"

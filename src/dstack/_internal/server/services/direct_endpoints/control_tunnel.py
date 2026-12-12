@@ -24,6 +24,16 @@ class ControlTunnelManager:
         self._tunnels: Dict[str, SSHTunnel] = {}
         self._ports: Dict[str, int] = {}
 
+    @staticmethod
+    def _port_is_free(port: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                return False
+            return True
+
     def _allocate_port(self) -> int:
         start = settings.DIRECT_ORIGIN_TUNNEL_PORT_START
         end = settings.DIRECT_ORIGIN_TUNNEL_PORT_END
@@ -31,12 +41,7 @@ class ControlTunnelManager:
         for port in range(start, end + 1):
             if port in used:
                 continue
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    s.bind(("127.0.0.1", port))
-                except OSError:
-                    continue
+            if self._port_is_free(port):
                 return port
         raise SSHError(
             f"No free control-tunnel ports in {start}-{end}; "
@@ -68,8 +73,20 @@ class ControlTunnelManager:
                 self._tunnels.pop(machine_id, None)
                 self._ports.pop(machine_id, None)
 
+            # Prefer the previously stored port only if it is still free. After a
+            # server restart a zombie ssh -L can hold the old port.
             local_port = preferred_local_port
-            if local_port is None or local_port in self._ports.values():
+            if (
+                local_port is None
+                or local_port in self._ports.values()
+                or not self._port_is_free(local_port)
+            ):
+                if local_port is not None and not self._port_is_free(local_port):
+                    logger.info(
+                        "Preferred control-tunnel port %s busy for %s; allocating another",
+                        local_port,
+                        machine_id,
+                    )
                 local_port = self._allocate_port()
 
             tunnel = SSHTunnel(

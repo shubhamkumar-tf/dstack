@@ -251,64 +251,78 @@ async def create_deployment(
             chunk_index=0,
         )
         await session.commit()
+        # Do not hold the request DB session while waiting — background
+        # pipelines need pool connections to provision and activate.
+        run_id = dep.run_id
+        run_name = dep.run_name
+        deployment_id = dep.id
+        await session.close()
 
         public_url, endpoint_id, hostname = await _wait_for_active_endpoint(
-            session, project, run_id=dep.run_id
+            project_id=project.id,
+            run_id=run_id,
         )
-        dep = await get_deployment(session, project, dep.id)
-        if public_url:
-            dep.status = DirectOriginDeploymentStatus.ACTIVE.value
-            dep.public_url = public_url
-            dep.endpoint_id = endpoint_id
-            dep.hostname = hostname
-            dep.error = None
-        else:
-            dep.status = DirectOriginDeploymentStatus.FAILED.value
-            dep.error = (
-                "timed out waiting for Direct-Origin endpoint to become ACTIVE "
-                f"(run={dep.run_name})"
-            )
-            dep.finished_at = get_current_datetime()
-        dep.updated_at = get_current_datetime()
-        await session.commit()
-        return serialize_deployment(dep)
+
+        from dstack._internal.server.db import get_session_ctx
+
+        async with get_session_ctx() as wait_session:
+            dep = await get_deployment(wait_session, project, deployment_id)
+            if public_url:
+                dep.status = DirectOriginDeploymentStatus.ACTIVE.value
+                dep.public_url = public_url
+                dep.endpoint_id = endpoint_id
+                dep.hostname = hostname
+                dep.error = None
+            else:
+                dep.status = DirectOriginDeploymentStatus.FAILED.value
+                dep.error = (
+                    "timed out waiting for Direct-Origin endpoint to become ACTIVE "
+                    f"(run={run_name})"
+                )
+                dep.finished_at = get_current_datetime()
+            dep.updated_at = get_current_datetime()
+            await wait_session.commit()
+            return serialize_deployment(dep)
     except Exception as e:
         logger.exception("deploy failed for %s", dep.id)
-        dep = await get_deployment(session, project, dep.id)
-        dep.status = DirectOriginDeploymentStatus.FAILED.value
-        dep.error = str(e)
-        dep.updated_at = get_current_datetime()
-        dep.finished_at = get_current_datetime()
-        await append_deployment_log(
-            session, deployment_id=dep.id, phase="deploy", body=str(e), chunk_index=1
-        )
-        await session.commit()
-        return serialize_deployment(dep)
+        from dstack._internal.server.db import get_session_ctx
+
+        async with get_session_ctx() as err_session:
+            dep = await get_deployment(err_session, project, dep.id)
+            dep.status = DirectOriginDeploymentStatus.FAILED.value
+            dep.error = str(e)
+            dep.updated_at = get_current_datetime()
+            dep.finished_at = get_current_datetime()
+            await append_deployment_log(
+                err_session, deployment_id=dep.id, phase="deploy", body=str(e), chunk_index=1
+            )
+            await err_session.commit()
+            return serialize_deployment(dep)
 
 
 async def _wait_for_active_endpoint(
-    session: AsyncSession,
-    project: ProjectModel,
     *,
+    project_id: uuid.UUID,
     run_id: Optional[uuid.UUID],
 ) -> tuple[Optional[str], Optional[uuid.UUID], Optional[str]]:
     if run_id is None:
         return None, None, None
+    from dstack._internal.server.db import get_session_ctx
+
     deadline = asyncio.get_event_loop().time() + DEPLOY_ACTIVE_TIMEOUT_SECONDS
     while asyncio.get_event_loop().time() < deadline:
-        result = await session.execute(
-            select(DirectEndpointModel).where(
-                DirectEndpointModel.project_id == project.id,
-                DirectEndpointModel.owner_run_id == run_id,
-                DirectEndpointModel.state == DirectEndpointState.ACTIVE.value,
+        async with get_session_ctx() as session:
+            result = await session.execute(
+                select(DirectEndpointModel).where(
+                    DirectEndpointModel.project_id == project_id,
+                    DirectEndpointModel.owner_run_id == run_id,
+                    DirectEndpointModel.state == DirectEndpointState.ACTIVE.value,
+                )
             )
-        )
-        ep = result.scalar_one_or_none()
-        if ep is not None:
-            return f"https://{ep.hostname}/", ep.id, ep.hostname
-        await session.commit()  # release / refresh
+            ep = result.scalar_one_or_none()
+            if ep is not None:
+                return f"https://{ep.hostname}/", ep.id, ep.hostname
         await asyncio.sleep(DEPLOY_POLL_INTERVAL_SECONDS)
-        await session.rollback()
     return None, None, None
 
 
