@@ -1694,8 +1694,86 @@ class DirectOriginMachineModel(BaseModel):
     origin_ca_cert_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     origin_ca_expires_on: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
     last_agent_heartbeat: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+    linked_instance_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUIDType(binary=False), nullable=True, index=True
+    )
+    linked_fleet_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
     updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+
+class DirectOriginDeployProfileModel(BaseModel):
+    __tablename__ = "direct_origin_deploy_profiles"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "name", name="uq_direct_origin_deploy_profiles_project_name"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(255))
+    image: Mapped[str] = mapped_column(String(512))
+    port: Mapped[int] = mapped_column(Integer)
+    configuration_json: Mapped[str] = mapped_column(Text, default="{}")
+    preflight_script_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    preflight_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    preflight_timeout_seconds: Mapped[int] = mapped_column(Integer, default=1800)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+
+
+class DirectOriginDeploymentModel(BaseModel):
+    __tablename__ = "direct_origin_deployments"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDType(binary=False), primary_key=True, default=uuid.uuid4
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("direct_origin_deploy_profiles.id", ondelete="CASCADE"), index=True
+    )
+    machine_id: Mapped[str] = mapped_column(
+        ForeignKey("direct_origin_machines.machine_id", ondelete="CASCADE"), index=True
+    )
+    run_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    run_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUIDType(binary=False), nullable=True)
+    endpoint_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUIDType(binary=False), nullable=True)
+    public_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    hostname: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="pending")
+    preflight_exit_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    updated_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(NaiveDateTime, nullable=True)
+
+
+class DirectOriginDeploymentLogModel(BaseModel):
+    __tablename__ = "direct_origin_deployment_logs"
+    __table_args__ = (
+        Index(
+            "ix_direct_origin_deployment_logs_deployment_phase",
+            "deployment_id",
+            "phase",
+            "chunk_index",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    deployment_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("direct_origin_deployments.id", ondelete="CASCADE"), index=True
+    )
+    phase: Mapped[str] = mapped_column(String(32))
+    chunk_index: Mapped[int] = mapped_column(Integer, default=0)
+    body: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(NaiveDateTime, default=get_current_datetime)
 
 
 class DirectEndpointModel(BaseModel):

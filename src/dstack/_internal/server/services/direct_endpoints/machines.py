@@ -229,6 +229,20 @@ async def connect_machine(
     machine.updated_at = now
 
     control_tunnel = machine.control_tunnel_status or "down"
+    if ok:
+        try:
+            from dstack._internal.server.services.direct_endpoints.machine_fleet_link import (
+                link_machine_to_fleet_instance,
+            )
+
+            await link_machine_to_fleet_instance(session, project, machine)
+        except Exception:
+            logger.warning(
+                "Could not link machine %s to fleet instance on connect",
+                machine_id,
+                exc_info=True,
+            )
+
     if ok and machine.direct_origin_capable:
         try:
             local_port, url = get_control_tunnel_manager().ensure_tunnel(
@@ -374,6 +388,18 @@ async def prepare_machine(
         machine.ssh_last_ok_at = get_current_datetime()
         machine.ssh_last_error = None
         machine.updated_at = get_current_datetime()
+        try:
+            from dstack._internal.server.services.direct_endpoints.machine_fleet_link import (
+                link_machine_to_fleet_instance,
+            )
+
+            await link_machine_to_fleet_instance(session, project, machine)
+        except Exception:
+            logger.warning(
+                "Could not link machine %s to fleet instance after prepare",
+                machine_id,
+                exc_info=True,
+            )
         await session.commit()
     except Exception as e:
         prepare_error = str(e)

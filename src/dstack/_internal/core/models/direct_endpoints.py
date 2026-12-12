@@ -274,3 +274,75 @@ class HostAgentAck(CoreModel):
     route_revision: int
     message: Optional[str] = None
     agent_boot_id: Optional[str] = None
+
+
+class DirectOriginDeployProfileCreateRequest(CoreModel):
+    name: str
+    image: str
+    port: Annotated[int, Field(ge=1, le=65535)]
+    preflight_script: str = "#!/bin/bash\nset -euo pipefail\necho preflight-ok\n"
+    preflight_timeout_seconds: Annotated[int, Field(ge=30, le=86400)] = 1800
+    env: dict[str, str] = Field(default_factory=dict)
+    configuration: dict = Field(default_factory=dict)
+    """Extra ServiceConfiguration fields merged into the generated run (resources, etc.)."""
+
+
+class DirectOriginDeployProfileInfo(CoreModel):
+    profile_id: UUID
+    name: str
+    image: str
+    port: int
+    preflight_script: Optional[str] = None
+    preflight_sha256: Optional[str] = None
+    preflight_timeout_seconds: int = 1800
+    configuration: dict = Field(default_factory=dict)
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class DirectOriginDeploymentStatus(str, Enum):
+    PENDING = "pending"
+    PREFLIGHT = "preflight"
+    DEPLOYING = "deploying"
+    ACTIVE = "active"
+    FAILED = "failed"
+    KILLING = "killing"
+    KILLED = "killed"
+
+
+class DirectOriginDeploymentCreateRequest(CoreModel):
+    profile_id: UUID
+    machine_id: str
+    run_name: Optional[str] = None
+
+
+class DirectOriginDeploymentInfo(CoreModel):
+    deployment_id: UUID
+    profile_id: UUID
+    machine_id: str
+    status: DirectOriginDeploymentStatus
+    run_name: Optional[str] = None
+    run_id: Optional[UUID] = None
+    endpoint_id: Optional[UUID] = None
+    public_url: Optional[str] = None
+    hostname: Optional[str] = None
+    preflight_exit_code: Optional[int] = None
+    error: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+
+
+class DirectOriginDeploymentKillResponse(CoreModel):
+    deployment_id: UUID
+    status: DirectOriginDeploymentStatus
+    run_stopped: bool = False
+    dns_freed: bool = False
+    route_removed: bool = False
+    error: Optional[str] = None
+
+
+class DirectOriginDeploymentLogsResponse(CoreModel):
+    deployment_id: UUID
+    phase: Optional[str] = None
+    body: str = ""

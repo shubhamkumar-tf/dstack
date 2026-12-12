@@ -64,6 +64,45 @@ curl -sS -X POST "$DSTACK_URL/api/project/main/direct_origin/machines/$MACHINE_I
 
 After `prepare`, the server reaches host-agent via an **in-process SSH local-forward** (no laptop `ssh -L`). Deploy / public URL allocation remains a **separate** API that targets a `ready` machine.
 
+## Deploy profiles, preflight, deploy, and kill
+
+Saved workload configs + preflight scripts (DB + local artifact store under `SERVER_DIR_PATH/direct_origin_artifacts`). Deploy wraps `runs/apply` / `submit_run` with Direct-Origin enabled. Kill stops the run and immediately tears down host route + Cloudflare DNS.
+
+Base: `/api/project/{project}/direct_origin`
+
+| Method | Path | Behavior |
+|--------|------|----------|
+| `POST` | `/deploy_profiles` | Create/update named profile (`image`, `port`, `preflight_script`, env/config). Script saved to disk + sha256 in DB. |
+| `GET` | `/deploy_profiles`, `/deploy_profiles/{id}` | List/get (includes script text). |
+| `DELETE` | `/deploy_profiles/{id}` | Delete profile + artifact file. |
+| `POST` | `/deployments` | Body: `{profile_id, machine_id, run_name?}`. Runs preflight over SSH (may install deps); on exit 0 submits service run pinned to machine IP; waits for ACTIVE public URL. |
+| `GET` | `/deployments`, `/deployments/{id}`, `/deployments/{id}/logs` | Status and full preflight/deploy/kill logs. |
+| `POST` | `/deployments/{id}/kill` | Stop run + `force_release` + immediate `teardown_endpoint_infra` (Caddy route + CF DNS). |
+
+Requirements:
+
+- Machine must be `ready` (Machines `/prepare`).
+- Prefer an SSH fleet instance whose hostname/IP matches the machine (auto-linked on prepare/connect). Deploy pins with `creation_policy: reuse` + `instances: [{hostname: <ip>}]`.
+- Preflight non-zero exit **blocks** `submit_run`; logs are stored.
+
+Example:
+
+```bash
+# Save profile
+curl -sS -X POST "$DSTACK_URL/api/project/main/direct_origin/deploy_profiles" \
+  -H "Authorization: Bearer $DSTACK_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"whoami","image":"traefik/whoami:latest","port":80,"preflight_script":"#!/bin/bash\nset -euo pipefail\necho ok\n"}'
+
+# Deploy to ready machine
+curl -sS -X POST "$DSTACK_URL/api/project/main/direct_origin/deployments" \
+  -H "Authorization: Bearer $DSTACK_TOKEN" -H "Content-Type: application/json" \
+  -d "{\"profile_id\":\"$PROFILE_ID\",\"machine_id\":\"$MACHINE_ID\"}"
+
+# Kill + free DNS
+curl -sS -X POST "$DSTACK_URL/api/project/main/direct_origin/deployments/$DEPLOYMENT_ID/kill" \
+  -H "Authorization: Bearer $DSTACK_TOKEN"
+```
+
 ## Host prep (manual / E2E fallback)
 
 ```bash
