@@ -1,4 +1,4 @@
-"""Unit tests for Direct-Origin deploy profiles / preflight / kill."""
+"""Unit tests for Direct-Origin deploy profiles / preflight / kill / apply_yaml."""
 
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,11 +11,31 @@ from dstack._internal.core.models.direct_endpoints import (
     DirectOriginDeployProfileCreateRequest,
     DirectOriginMachineStatus,
 )
-from dstack._internal.utils.common import get_current_datetime
+
+WHOAMI_APPLY_YAML = """\
+type: service
+name: whoami-e2e
+image: whoami-poc:local
+entrypoint: /whoami
+user: root
+port: 80
+auth: false
+gateway: false
+replicas: 1
+fleets: [e2e-ssh-fleet]
+resources:
+  cpu: x86:1..
+  memory: 512MB..
+  disk: 10GB..
+direct_endpoints:
+  enabled: true
+  mode: per-replica
+  domain: winsli.com
+"""
 
 
 @pytest.mark.asyncio
-async def test_create_profile_writes_artifact(tmp_path):
+async def test_create_profile_stores_apply_yaml(tmp_path):
     from dstack._internal.server.services.direct_endpoints import deploy_profiles as mod
     from dstack._internal.server.services.direct_endpoints.artifact_store import (
         LocalArtifactStore,
@@ -34,8 +54,7 @@ async def test_create_profile_writes_artifact(tmp_path):
     store = LocalArtifactStore(root=tmp_path)
     body = DirectOriginDeployProfileCreateRequest(
         name="whoami",
-        image="traefik/whoami:latest",
-        port=80,
+        apply_yaml=WHOAMI_APPLY_YAML,
         preflight_script="#!/bin/bash\necho ok\n",
     )
 
@@ -43,7 +62,9 @@ async def test_create_profile_writes_artifact(tmp_path):
         info = await mod.create_or_update_profile(session, project, body)
 
     assert info.name == "whoami"
-    assert info.image == "traefik/whoami:latest"
+    assert info.image == "whoami-poc:local"
+    assert info.port == 80
+    assert "type: service" in info.apply_yaml
     assert info.preflight_sha256
     assert info.preflight_script == "#!/bin/bash\necho ok\n"
     rel = f"projects/{project.id}/deploy_profiles/{info.profile_id}/preflight.sh"
@@ -51,20 +72,67 @@ async def test_create_profile_writes_artifact(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_preflight_failure_blocks_submit_run():
+async def test_create_deployment_returns_pending_and_spawns_job():
     from dstack._internal.server.services.direct_endpoints import deployments as mod
 
     session = AsyncMock()
+    session.commit = AsyncMock()
+    session.refresh = AsyncMock()
     user = MagicMock()
+    user.id = uuid.uuid4()
     user.ssh_public_key = "ssh-rsa A"
     project = MagicMock()
     project.id = uuid.uuid4()
 
     profile = MagicMock()
     profile.id = uuid.uuid4()
-    profile.image = "traefik/whoami"
+    profile.preflight_script_path = "p/preflight.sh"
+    profile.configuration_json = '{"apply_yaml": "type: service\\nimage: nginx\\nport: 80\\n"}'
+
+    machine = MagicMock()
+    machine.machine_id = "m-1"
+    machine.status = DirectOriginMachineStatus.READY.value
+    machine.direct_origin_capable = True
+
+    with patch.object(mod, "get_profile", AsyncMock(return_value=profile)), patch.object(
+        mod, "get_machine", AsyncMock(return_value=machine)
+    ), patch.object(
+        mod, "ensure_machine_fleet_link_or_error", AsyncMock()
+    ), patch.object(
+        mod, "link_machine_to_fleet_instance", AsyncMock(return_value=True)
+    ), patch.object(
+        mod, "get_artifact_store"
+    ) as store_mock, patch.object(
+        mod, "_spawn_deployment_job"
+    ) as spawn:
+        store_mock.return_value.exists.return_value = True
+        body = DirectOriginDeploymentCreateRequest(
+            profile_id=profile.id, machine_id=machine.machine_id
+        )
+        result = await mod.create_deployment(session, user, project, body)
+
+    assert result.status == DirectOriginDeploymentStatus.PENDING
+    spawn.assert_called_once()
+    assert spawn.call_args.kwargs["user_id"] == user.id
+    assert spawn.call_args.kwargs["project_id"] == project.id
+
+
+@pytest.mark.asyncio
+async def test_background_job_preflight_failure_blocks_apply_plan():
+    from dstack._internal.server.services.direct_endpoints import deployments as mod
+
+    user = MagicMock()
+    user.id = uuid.uuid4()
+    user.ssh_public_key = "ssh-rsa A"
+    project = MagicMock()
+    project.id = uuid.uuid4()
+
+    profile = MagicMock()
+    profile.id = uuid.uuid4()
+    profile.name = "whoami"
+    profile.image = "whoami-poc:local"
     profile.port = 80
-    profile.configuration_json = "{}"
+    profile.configuration_json = '{"apply_yaml": ' + repr(WHOAMI_APPLY_YAML) + "}"
     profile.preflight_script_path = "p/preflight.sh"
     profile.preflight_timeout_seconds = 60
 
@@ -78,54 +146,59 @@ async def test_preflight_failure_blocks_submit_run():
     machine.ssh_port = 22
 
     dep_id = uuid.uuid4()
+    dep = MagicMock()
+    dep.id = dep_id
+    dep.profile_id = profile.id
+    dep.machine_id = machine.machine_id
+    dep.status = DirectOriginDeploymentStatus.PENDING.value
+    dep.preflight_exit_code = None
+    dep.error = None
+    dep.finished_at = None
 
-    async def _get_dep(*_a, **_k):
-        d = MagicMock()
-        d.id = dep_id
-        d.profile_id = profile.id
-        d.machine_id = machine.machine_id
-        d.status = DirectOriginDeploymentStatus.FAILED.value
-        d.run_name = None
-        d.run_id = None
-        d.endpoint_id = None
-        d.public_url = None
-        d.hostname = None
-        d.preflight_exit_code = 1
-        d.error = "preflight failed with exit code 1"
-        d.created_at = get_current_datetime()
-        d.updated_at = get_current_datetime()
-        d.finished_at = get_current_datetime()
-        return d
+    async def _session_get(model, key):
+        name = getattr(model, "__name__", str(model))
+        if "Project" in name:
+            return project
+        if "User" in name:
+            return user
+        return None
 
-    with patch.object(mod, "get_profile", AsyncMock(return_value=profile)), patch.object(
+    session = AsyncMock()
+    session_ctx = MagicMock()
+    session_ctx.__aenter__ = AsyncMock(return_value=session)
+    session_ctx.__aexit__ = AsyncMock(return_value=False)
+    session.get = AsyncMock(side_effect=_session_get)
+    session.commit = AsyncMock()
+    session.refresh = AsyncMock()
+
+    with patch.object(mod, "get_session_ctx", return_value=session_ctx), patch.object(
+        mod, "get_deployment", AsyncMock(return_value=dep)
+    ), patch.object(
+        mod, "get_profile", AsyncMock(return_value=profile)
+    ), patch.object(
         mod, "get_machine", AsyncMock(return_value=machine)
-    ), patch.object(
-        mod, "ensure_machine_fleet_link_or_error", AsyncMock()
-    ), patch.object(
-        mod, "link_machine_to_fleet_instance", AsyncMock(return_value=True)
     ), patch.object(
         mod, "get_artifact_store"
     ) as store_mock, patch.object(
         mod, "_get_pem", return_value="KEY"
     ), patch.object(
-        mod, "run_preflight_on_machine", return_value=(1, "missing cuda")
+        mod, "run_async", AsyncMock(return_value=(1, "missing cuda"))
     ), patch.object(
         mod, "append_deployment_log", AsyncMock()
     ), patch.object(
-        mod, "get_deployment", AsyncMock(side_effect=_get_dep)
-    ), patch.object(
-        mod, "submit_run", AsyncMock()
-    ) as submit:
-        store_mock.return_value.exists.return_value = True
+        mod, "apply_plan", AsyncMock()
+    ) as apply:
         store_mock.return_value.read_text.return_value = "#!/bin/bash\nexit 1\n"
-        body = DirectOriginDeploymentCreateRequest(
-            profile_id=profile.id, machine_id=machine.machine_id
+        await mod._run_deployment_job(
+            deployment_id=dep_id,
+            user_id=user.id,
+            project_id=project.id,
+            run_name=None,
         )
-        result = await mod.create_deployment(session, user, project, body)
 
-    submit.assert_not_called()
-    assert result.status == DirectOriginDeploymentStatus.FAILED
-    assert result.preflight_exit_code == 1
+    apply.assert_not_called()
+    assert dep.status == DirectOriginDeploymentStatus.FAILED.value
+    assert dep.preflight_exit_code == 1
 
 
 @pytest.mark.asyncio
@@ -162,11 +235,6 @@ async def test_kill_calls_teardown():
     machine = MagicMock()
     machine.agent_base_url = "http://127.0.0.1:19101"
 
-    session.get = AsyncMock(side_effect=lambda model, key: {
-        type(ep): ep,
-        # fallbacks
-    }.get(model))
-
     async def _session_get(model, key):
         name = getattr(model, "__name__", str(model))
         if "DirectEndpointDns" in name:
@@ -201,20 +269,19 @@ async def test_kill_calls_teardown():
     assert result.dns_freed is True
 
 
-def test_build_service_configuration_pins_hostname():
-    from dstack._internal.server.services.direct_endpoints.deployments import (
-        _build_service_configuration,
+def test_load_apply_yaml_matches_dstack_apply_document():
+    from dstack._internal.server.services.direct_endpoints.apply_config import (
+        load_service_configuration_from_apply_yaml,
     )
 
-    cfg = _build_service_configuration(
-        image="nginx:alpine",
-        port=8080,
-        configuration={"env": {"A": "1"}},
-        run_name="web",
-        machine_ip="10.0.0.5",
-        fleet_name="do-fleet",
+    cfg = load_service_configuration_from_apply_yaml(
+        WHOAMI_APPLY_YAML,
+        fleet_name="fallback-fleet",
     )
+    assert cfg.type == "service"
+    assert cfg.image == "whoami-poc:local"
     assert cfg.gateway is False
     assert cfg.direct_endpoints is not None and cfg.direct_endpoints.enabled
-    assert cfg.instances is not None
-    assert cfg.instances[0].hostname == "10.0.0.5"
+    # fleets from YAML win over machine-linked fallback
+    assert [f.name for f in cfg.fleets] == ["e2e-ssh-fleet"]
+    assert cfg.resources is not None

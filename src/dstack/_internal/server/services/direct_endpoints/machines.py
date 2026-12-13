@@ -469,18 +469,37 @@ async def delete_machine(
     await session.commit()
 
 
+async def _machine_for_agent_lookup(
+    session: AsyncSession,
+    machine_id: str,
+) -> Optional[DirectOriginMachineModel]:
+    """Resolve DirectOrigin machine row from endpoint / fleet machine_id."""
+    machine = await session.get(DirectOriginMachineModel, machine_id)
+    if machine is not None:
+        return machine
+    # SSH fleet jobs use machine_id host-<public_ip>; map to onboarded Machines row.
+    if machine_id.startswith("host-"):
+        ip = machine_id.removeprefix("host-")
+        result = await session.execute(
+            select(DirectOriginMachineModel).where(
+                DirectOriginMachineModel.public_ipv4 == ip,
+            )
+        )
+        return result.scalar_one_or_none()
+    return None
+
+
 async def resolve_agent_client_for_machine(
     session: AsyncSession,
     machine_id: str,
 ) -> Tuple[Optional[HostAgentClient], Optional[str]]:
     """Return HostAgentClient using per-machine tunnel URL when available."""
-    machine = await session.get(DirectOriginMachineModel, machine_id)
+    machine = await _machine_for_agent_lookup(session, machine_id)
     if machine is None:
         return None, None
-    url = machine.agent_base_url
     token = _get_agent_token(machine) if machine.agent_token_encrypted else None
-    if url and machine.control_tunnel_status == "up":
-        return HostAgentClient(url, token=token), url
+    # Always re-open the SSH forward when we have credentials: after a server
+    # restart the DB may still say tunnel "up" while the local forward is gone.
     if (
         machine.public_ipv4
         and machine.ssh_user
@@ -507,4 +526,7 @@ async def resolve_agent_client_for_machine(
             logger.warning("Failed to open control tunnel for %s: %s", machine_id, e)
             machine.control_tunnel_status = "error"
             await session.commit()
+    url = machine.agent_base_url
+    if url:
+        return HostAgentClient(url, token=token), url
     return None, machine.agent_base_url

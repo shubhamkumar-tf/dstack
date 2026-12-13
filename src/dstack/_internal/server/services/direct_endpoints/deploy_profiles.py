@@ -1,4 +1,4 @@
-"""CRUD for Direct-Origin deploy profiles (config + preflight script)."""
+"""CRUD for Direct-Origin deploy profiles (apply YAML + preflight script)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,9 @@ from dstack._internal.core.models.direct_endpoints import (
     DirectOriginDeployProfileInfo,
 )
 from dstack._internal.server.models import DirectOriginDeployProfileModel, ProjectModel
+from dstack._internal.server.services.direct_endpoints.apply_config import (
+    extract_image_and_port,
+)
 from dstack._internal.server.services.direct_endpoints.artifact_store import (
     get_artifact_store,
     profile_preflight_relative_path,
@@ -23,6 +26,20 @@ from dstack._internal.server.services.direct_endpoints.errors import (
     DirectOriginError,
 )
 from dstack._internal.utils.common import get_current_datetime
+
+_APPLY_YAML_KEY = "apply_yaml"
+
+
+def get_profile_apply_yaml(profile: DirectOriginDeployProfileModel) -> str:
+    try:
+        configuration = json.loads(profile.configuration_json or "{}")
+    except json.JSONDecodeError:
+        configuration = {}
+    if isinstance(configuration, dict):
+        raw = configuration.get(_APPLY_YAML_KEY)
+        if isinstance(raw, str) and raw.strip():
+            return raw
+    return ""
 
 
 def serialize_profile(
@@ -35,19 +52,15 @@ def serialize_profile(
         store = get_artifact_store()
         if store.exists(profile.preflight_script_path):
             script = store.read_text(profile.preflight_script_path)
-    try:
-        configuration = json.loads(profile.configuration_json or "{}")
-    except json.JSONDecodeError:
-        configuration = {}
     return DirectOriginDeployProfileInfo(
         profile_id=profile.id,
         name=profile.name,
+        apply_yaml=get_profile_apply_yaml(profile),
         image=profile.image,
         port=int(profile.port),
         preflight_script=script,
         preflight_sha256=profile.preflight_sha256,
         preflight_timeout_seconds=int(profile.preflight_timeout_seconds or 1800),
-        configuration=configuration,
         created_at=profile.created_at,
         updated_at=profile.updated_at,
     )
@@ -83,10 +96,11 @@ async def create_or_update_profile(
 ) -> DirectOriginDeployProfileInfo:
     if not body.name.strip():
         raise DirectOriginError("profile name is required")
-    if not body.image.strip():
-        raise DirectOriginError("image is required")
     if not body.preflight_script.strip():
         raise DirectOriginError("preflight_script is required")
+
+    image, port = extract_image_and_port(body.apply_yaml)
+    configuration = {_APPLY_YAML_KEY: body.apply_yaml}
 
     result = await session.execute(
         select(DirectOriginDeployProfileModel).where(
@@ -96,17 +110,14 @@ async def create_or_update_profile(
     )
     profile = result.scalar_one_or_none()
     now = get_current_datetime()
-    configuration = dict(body.configuration or {})
-    if body.env:
-        configuration["env"] = body.env
 
     if profile is None:
         profile = DirectOriginDeployProfileModel(
             id=uuid.uuid4(),
             project_id=project.id,
             name=body.name,
-            image=body.image,
-            port=body.port,
+            image=image,
+            port=port,
             configuration_json=json.dumps(configuration),
             preflight_timeout_seconds=body.preflight_timeout_seconds,
             created_at=now,
@@ -115,8 +126,8 @@ async def create_or_update_profile(
         session.add(profile)
         await session.flush()
     else:
-        profile.image = body.image
-        profile.port = body.port
+        profile.image = image
+        profile.port = port
         profile.configuration_json = json.dumps(configuration)
         profile.preflight_timeout_seconds = body.preflight_timeout_seconds
         profile.updated_at = now

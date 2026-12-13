@@ -58,7 +58,7 @@ def _ensure_enabled_postgres() -> None:
 
 @router.post(
     "/deploy_profiles",
-    summary="Create or update deploy profile",
+    summary="Create/update profile from dstack apply YAML",
     response_model=DirectOriginDeployProfileInfo,
 )
 async def upsert_deploy_profile(
@@ -117,7 +117,7 @@ async def delete_deploy_profile(
 
 @router.post(
     "/deployments",
-    summary="Deploy profile to a ready machine (preflight then apply)",
+    summary="Async deploy via apply_plan (poll GET for status/URL)",
     response_model=DirectOriginDeploymentInfo,
 )
 async def create_direct_origin_deployment(
@@ -148,7 +148,7 @@ async def list_direct_origin_deployments(
 
 @router.get(
     "/deployments/{deployment_id}",
-    summary="Get deployment",
+    summary="Poll deployment status from DB (pending/preflight/deploying/active/failed)",
     response_model=DirectOriginDeploymentInfo,
 )
 async def get_direct_origin_deployment(

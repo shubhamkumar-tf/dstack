@@ -128,8 +128,26 @@ async def bind_direct_endpoint(
     if ep.generation != expected_generation:
         raise DirectGenerationMismatch()
 
+    # SSH fleet uses machine_id host-<ip>; prefer onboarded Machines API row (m-*) on same IP.
+    resolved_machine_id = machine_id
+    if machine_id.startswith("host-"):
+        origin_candidate = machine_id.removeprefix("host-") or origin_ip
+        q = (
+            select(DirectOriginMachineModel)
+            .where(
+                DirectOriginMachineModel.project_id == project.id,
+                DirectOriginMachineModel.public_ipv4 == origin_candidate,
+                DirectOriginMachineModel.ssh_private_key_encrypted.isnot(None),
+            )
+            .order_by(DirectOriginMachineModel.prepared_at.desc().nullslast())
+        )
+        onboarded = (await session.execute(q)).scalars().first()
+        if onboarded is not None:
+            resolved_machine_id = onboarded.machine_id
+
     # Ensure machine inventory row exists BEFORE setting endpoint.machine_id FK.
-    machine = await session.get(DirectOriginMachineModel, machine_id)
+    machine = await session.get(DirectOriginMachineModel, resolved_machine_id)
+    machine_id = resolved_machine_id
     if machine is None:
         machine = DirectOriginMachineModel(
             machine_id=machine_id,

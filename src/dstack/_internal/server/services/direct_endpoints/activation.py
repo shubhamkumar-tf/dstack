@@ -135,6 +135,10 @@ async def activate_bound_endpoint(
                 session, ep.machine_id
             )
         if resolved_client is None:
+            if ep.machine_id and ep.machine_id.startswith("m-"):
+                raise DirectOriginError(
+                    f"host-agent unavailable for machine {ep.machine_id}"
+                )
             resolved_client = HostAgentClient(
                 resolved_url or settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
             )
