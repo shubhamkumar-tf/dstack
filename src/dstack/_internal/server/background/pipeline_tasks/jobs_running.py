@@ -1378,6 +1378,7 @@ async def _maybe_release_direct_origin(
                         "generation": ep.generation,
                         "route_revision": ep.route_revision,
                         "record_id": dns.cloudflare_record_id if dns else None,
+                        "machine_id": ep.machine_id,
                     }
                 )
             await session.commit()
@@ -1388,6 +1389,7 @@ async def _maybe_release_direct_origin(
                 origin_record_id=job_info["record_id"],
                 generation=job_info["generation"],
                 route_revision=job_info["route_revision"],
+                machine_id=job_info.get("machine_id"),
             )
             async with get_session_ctx() as session:
                 ep = await session.get(DirectEndpointModel, job_info["endpoint_id"])

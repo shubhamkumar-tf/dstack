@@ -526,7 +526,8 @@ async def resolve_agent_client_for_machine(
             logger.warning("Failed to open control tunnel for %s: %s", machine_id, e)
             machine.control_tunnel_status = "error"
             await session.commit()
-    url = machine.agent_base_url
-    if url:
-        return HostAgentClient(url, token=token), url
-    return None, machine.agent_base_url
+            # Do not return a stale agent_base_url from a previous process — the
+            # local forward is gone and upsert would only produce ConnectError spam.
+            return None, None
+    # No credentials / not capable: cannot prove a live forward exists.
+    return None, None

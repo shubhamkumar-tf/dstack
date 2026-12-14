@@ -24,7 +24,6 @@ from dstack._internal.server.models import (
     DirectEndpointDnsModel,
     DirectEndpointModel,
     DirectOriginDeploymentModel,
-    DirectOriginMachineModel,
     ProjectModel,
     UserModel,
 )
@@ -508,11 +507,18 @@ async def kill_deployment(
             route_revision = ep.route_revision if ep else 0
             machine_id = ep.machine_id if ep else dep.machine_id
 
-            agent_base_url = None
+            teardown_agent = None
             if machine_id:
-                machine = await session.get(DirectOriginMachineModel, machine_id)
-                if machine is not None:
-                    agent_base_url = machine.agent_base_url
+                try:
+                    teardown_agent, _ = await resolve_agent_client_for_machine(
+                        session, machine_id
+                    )
+                except Exception:
+                    logger.warning(
+                        "kill: could not reopen host-agent tunnel for %s",
+                        machine_id,
+                        exc_info=True,
+                    )
 
             await force_release_direct_endpoint(
                 session,
@@ -528,7 +534,8 @@ async def kill_deployment(
                     origin_record_id=record_id,
                     generation=generation,
                     route_revision=route_revision,
-                    agent_base_url=agent_base_url,
+                    machine_id=machine_id,
+                    agent_client=teardown_agent,
                 )
                 route_removed = True
                 dns_freed = record_id is not None

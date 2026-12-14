@@ -21,10 +21,22 @@ from dstack._internal.server.services.direct_endpoints.activation import (
     activate_bound_endpoint,
     teardown_endpoint_infra,
 )
+from dstack._internal.server.services.direct_endpoints.errors import (
+    DirectHostAgentError,
+    DirectOriginError,
+)
 from dstack._internal.server.services.direct_endpoints.lifecycle import finalize_quarantine
 from dstack._internal.utils.common import get_current_datetime
 
 logger = logging.getLogger(__name__)
+
+
+def _is_host_agent_unavailable(exc: BaseException) -> bool:
+    if isinstance(exc, DirectHostAgentError):
+        return True
+    if isinstance(exc, DirectOriginError) and "host-agent unavailable" in str(exc).lower():
+        return True
+    return False
 
 
 async def reconcile_direct_endpoint_routes(
@@ -60,12 +72,14 @@ async def reconcile_direct_endpoint_routes(
                     hostname = ep.hostname
                     generation = ep.generation
                     route_revision = ep.route_revision
+                    machine_id = ep.machine_id
                     eid = ep.id
                 await teardown_endpoint_infra(
                     hostname=hostname,
                     origin_record_id=record_id,
                     generation=generation,
                     route_revision=route_revision,
+                    machine_id=machine_id,
                 )
                 async with get_session_ctx() as session:
                     row = await session.get(DirectEndpointModel, eid)
@@ -98,8 +112,15 @@ async def reconcile_direct_endpoint_routes(
                         await activate_bound_endpoint(session, project, ep.id)
                         await session.commit()
                         count += 1
-        except Exception:
-            logger.exception("Reconcile failed for direct endpoint %s", ep.id)
+        except Exception as e:
+            if _is_host_agent_unavailable(e):
+                logger.warning(
+                    "Reconcile skipped for direct endpoint %s: %s",
+                    ep.id,
+                    e,
+                )
+            else:
+                logger.exception("Reconcile failed for direct endpoint %s", ep.id)
     return count
 
 

@@ -135,10 +135,12 @@ async def activate_bound_endpoint(
                 session, ep.machine_id
             )
         if resolved_client is None:
-            if ep.machine_id and ep.machine_id.startswith("m-"):
+            if ep.machine_id:
+                # Machine-bound endpoints must not fall back to blind :7420.
                 raise DirectOriginError(
                     f"host-agent unavailable for machine {ep.machine_id}"
                 )
+            # Lab / no machine_id: optional settings base URL.
             resolved_client = HostAgentClient(
                 resolved_url or settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
             )
@@ -152,6 +154,14 @@ async def activate_bound_endpoint(
             route_revision=route_revision,
             readiness_path=readiness_path,
         )
+    except DirectHostAgentError as e:
+        # Transient: control tunnel / agent down after restart. Do not hard-ERROR.
+        ep.state = DirectEndpointState.RECOVERING.value
+        ep.last_error = f"host route failed: {e}"
+        ep.updated_at = get_current_datetime()
+        metrics.incr("direct_origin_host_route_errors")
+        await session.commit()
+        raise
     except Exception as e:
         ep.state = DirectEndpointState.ERROR.value
         ep.last_error = f"host route failed: {e}"
@@ -253,19 +263,47 @@ async def teardown_endpoint_infra(
     generation: int,
     route_revision: int,
     agent_base_url: Optional[str] = None,
+    machine_id: Optional[str] = None,
     dns_client: Optional[CloudflareDnsClient] = None,
     agent_client: Optional[HostAgentClient] = None,
 ) -> None:
-    """Remove host route then DNS (network). Persist quarantine separately."""
-    agent = agent_client or HostAgentClient(
-        agent_base_url or settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
-    )
+    """Remove host route then DNS (network). Persist quarantine separately.
+
+    When ``machine_id`` is set and no ``agent_client`` is provided, reopens the
+    per-machine SSH control tunnel before talking to host-agent (server restart
+    drops in-process forwards).
+    """
+    agent = agent_client
+    if agent is None and machine_id:
+        from dstack._internal.server.db import get_session_ctx
+        from dstack._internal.server.services.direct_endpoints.machines import (
+            resolve_agent_client_for_machine,
+        )
+
+        try:
+            async with get_session_ctx() as session:
+                resolved, _ = await resolve_agent_client_for_machine(session, machine_id)
+                agent = resolved
+        except Exception as e:
+            logger.warning(
+                "Failed reopening host-agent tunnel for %s (machine=%s): %s",
+                hostname,
+                machine_id,
+                e,
+            )
+    if agent is None:
+        agent = HostAgentClient(
+            agent_base_url or settings.DIRECT_ORIGIN_HOST_AGENT_BASE_URL
+        )
     try:
         await agent.remove_http_route(
             hostname=hostname,
             generation=generation,
             route_revision=route_revision,
         )
+    except DirectHostAgentError as e:
+        # Expected when tunnel/agent is down after restart; do not dump traceback.
+        logger.warning("Failed removing host route for %s: %s", hostname, e)
     except Exception:
         logger.exception("Failed removing host route for %s", hostname)
     dns = dns_client or CloudflareDnsClient()
