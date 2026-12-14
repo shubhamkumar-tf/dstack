@@ -66,7 +66,11 @@ After `prepare`, the server reaches host-agent via an **in-process SSH local-for
 
 ## Deploy profiles, preflight, deploy, and kill
 
-Profiles store the **same YAML as `dstack apply -f`** plus a preflight script (DB + local artifact store under `SERVER_DIR_PATH/direct_origin_artifacts`). Deploy does **not** invent a ServiceConfiguration: background job parses `apply_yaml` and calls server `runs.apply_plan` (identical path to the CLI). Kill stops the run and immediately tears down host route + Cloudflare DNS.
+Profiles store the **same YAML as `dstack apply -f`** (for `image` / `port`) plus a preflight script (DB + local artifact store under `SERVER_DIR_PATH/direct_origin_artifacts`).
+
+Deploy starts a **host-agent-managed Docker container** on the chosen machine (unique loopback publish port in `18080–18999`), allocates a unique exact Cloudflare hostname, upserts Host Caddy, and activates DNS. This does **not** use fleet `blocks` / `runs.apply_plan`, so **multiple containers can run concurrently on one VM**, each with its own `public_url`.
+
+Kill stops the managed container and immediately tears down host route + Cloudflare DNS.
 
 Base: `/api/project/{project}/direct_origin`
 
@@ -75,15 +79,16 @@ Base: `/api/project/{project}/direct_origin`
 | `POST` | `/deploy_profiles` | Create/update named profile: `apply_yaml` (required, `type: service`) + `preflight_script`. Image/port derived from YAML. |
 | `GET` | `/deploy_profiles`, `/deploy_profiles/{id}` | List/get (includes `apply_yaml` + script text). |
 | `DELETE` | `/deploy_profiles/{id}` | Delete profile + artifact file. |
-| `POST` | `/deployments` | Body: `{profile_id, machine_id, run_name?}`. Returns immediately with `status=pending` and starts a **background** job (preflight → `apply_plan` → wait ACTIVE). |
-| `GET` | `/deployments`, `/deployments/{id}`, `/deployments/{id}/logs` | **Poll** status from DB (`pending` → `preflight` → `deploying` → `active` / `failed`). Includes `public_url` when active. Logs for preflight/deploy/kill. |
-| `POST` | `/deployments/{id}/kill` | Stop run + `force_release` + immediate `teardown_endpoint_infra` (Caddy route + CF DNS). |
+| `POST` | `/deployments` | Body: `{profile_id, machine_id, run_name?}`. Returns immediately with `status=pending` and starts a **background** job (preflight → allocate URL → host-agent `containers/start` → Caddy + CF). |
+| `GET` | `/deployments`, `/deployments/{id}`, `/deployments/{id}/logs` | **Poll** status from DB (`pending` → `preflight` → `deploying` → `active` / `failed`). Includes `public_url`, `hostname`, `host_port`, `container_id` when active. |
+| `POST` | `/deployments/{id}/kill` | Stop container via host-agent + `force_release` + immediate `teardown_endpoint_infra` (Caddy route + CF DNS). |
 
 Requirements:
 
-- Machine must be `ready` (Machines `/prepare`).
-- Prefer an SSH fleet instance whose hostname/IP matches the machine (auto-linked on prepare/connect). Put `fleets: [...]` in the apply YAML (same as CLI); if omitted, deploy injects the machine's linked fleet name only.
-- Preflight non-zero exit **blocks** `apply_plan`; logs are stored.
+- Machine must be `ready` (Machines `/prepare`) with control tunnel `up` (ensured on deploy create).
+- Fleet link is **not** required for Deploy API packing.
+- Use distinct `run_name` values (e.g. `whoami-a` / `whoami-b` / `whoami-c`) so container names stay unique.
+- Preflight non-zero exit **blocks** container start; logs are stored.
 
 Example:
 

@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from dstack._internal.host_agent import __version__
 from dstack._internal.host_agent.docker_inventory import is_allowed_upstream, list_containers
+from dstack._internal.host_agent.docker_ops import DockerOpsError, start_container, stop_container
 from dstack._internal.host_agent.route_manager import CaddyRouteManager
 from dstack._internal.host_agent.state import (
     DEFAULT_LISTEN,
@@ -69,7 +70,12 @@ class HostAgentHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "version": __version__,
                     "boot_id": _STORE.boot_id,
-                    "features": ["http_routes", "local_health", "docker_inventory"],
+                    "features": [
+                        "http_routes",
+                        "local_health",
+                        "docker_inventory",
+                        "docker_ops",
+                    ],
                     "caddy": True,
                 },
             )
@@ -101,6 +107,12 @@ class HostAgentHandler(BaseHTTPRequestHandler):
             _json_response(self, 400, {"ok": False, "error": "invalid json"})
             return
 
+        if path == "/v1/containers/start":
+            self._containers_start(body)
+            return
+        if path == "/v1/containers/stop":
+            self._containers_stop(body)
+            return
         if path == "/v1/routes/http/upsert":
             self._upsert(body)
             return
@@ -118,6 +130,34 @@ class HostAgentHandler(BaseHTTPRequestHandler):
             self._local_health(body)
             return
         _json_response(self, 404, {"ok": False, "error": "not found"})
+
+    def _containers_start(self, body: Dict[str, Any]) -> None:
+        try:
+            result = start_container(
+                name=str(body.get("name") or ""),
+                image=str(body.get("image") or ""),
+                container_port=int(body.get("container_port") or 0),
+                host_port=int(body.get("host_port") or 0),
+                env=body.get("env") if isinstance(body.get("env"), dict) else None,
+                labels=body.get("labels") if isinstance(body.get("labels"), dict) else None,
+            )
+            result["boot_id"] = _STORE.boot_id if _STORE is not None else None
+            _json_response(self, 200, result)
+        except DockerOpsError as e:
+            _json_response(self, e.code, {"ok": False, "error": str(e)})
+        except (TypeError, ValueError) as e:
+            _json_response(self, 400, {"ok": False, "error": str(e)})
+
+    def _containers_stop(self, body: Dict[str, Any]) -> None:
+        try:
+            result = stop_container(
+                name=body.get("name"),
+                container_id=body.get("container_id"),
+            )
+            result["boot_id"] = _STORE.boot_id if _STORE is not None else None
+            _json_response(self, 200, result)
+        except DockerOpsError as e:
+            _json_response(self, e.code, {"ok": False, "error": str(e)})
 
     def _upsert(self, body: Dict[str, Any]) -> None:
         assert _STORE is not None and _MANAGER is not None

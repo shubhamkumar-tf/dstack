@@ -80,6 +80,41 @@ class HostAgentClient:
     async def list_containers(self) -> Dict[str, Any]:
         return await self._request("GET", "/v1/containers")
 
+    async def start_container(
+        self,
+        *,
+        name: str,
+        image: str,
+        container_port: int,
+        host_port: int,
+        env: Optional[Dict[str, str]] = None,
+        labels: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "name": name,
+            "image": image,
+            "container_port": container_port,
+            "host_port": host_port,
+        }
+        if env:
+            body["env"] = env
+        if labels:
+            body["labels"] = labels
+        return await self._request("POST", "/v1/containers/start", json=body)
+
+    async def stop_container(
+        self,
+        *,
+        name: Optional[str] = None,
+        container_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if name:
+            body["name"] = name
+        if container_id:
+            body["container_id"] = container_id
+        return await self._request("POST", "/v1/containers/stop", json=body)
+
     async def heartbeat(self) -> Dict[str, Any]:
         return await self._request("GET", "/v1/heartbeat")
 

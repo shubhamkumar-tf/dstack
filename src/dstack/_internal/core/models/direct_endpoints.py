@@ -326,6 +326,9 @@ class DirectOriginDeploymentInfo(CoreModel):
     endpoint_id: Optional[UUID] = None
     public_url: Optional[str] = None
     hostname: Optional[str] = None
+    container_id: Optional[str] = None
+    host_port: Optional[int] = None
+    private_target: Optional[str] = None
     preflight_exit_code: Optional[int] = None
     error: Optional[str] = None
     created_at: Optional[datetime] = None
@@ -337,6 +340,7 @@ class DirectOriginDeploymentKillResponse(CoreModel):
     deployment_id: UUID
     status: DirectOriginDeploymentStatus
     run_stopped: bool = False
+    """True when the managed container was stopped (or legacy run stopped)."""
     dns_freed: bool = False
     route_removed: bool = False
     error: Optional[str] = None

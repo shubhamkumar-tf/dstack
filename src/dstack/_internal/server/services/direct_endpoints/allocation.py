@@ -67,6 +67,7 @@ async def allocate_direct_endpoint(
     domain: Optional[str] = None,
     machine_id: Optional[str] = None,
     requested_label: Optional[str] = None,
+    owner_kind: str = "replica",
 ) -> DirectEndpointModel:
     _require_enabled_postgres()
     apex = domain or settings.DIRECT_ORIGIN_DOMAIN
@@ -133,7 +134,7 @@ async def allocate_direct_endpoint(
     slot.deployment_session_id = deployment_session_id or uuid.uuid4()
     slot.owner_run_id = run_id
     slot.owner_replica_num = replica_num
-    slot.owner_kind = "replica"
+    slot.owner_kind = owner_kind
     slot.machine_id = machine_id
     slot.assigned_at = now
     slot.updated_at = now

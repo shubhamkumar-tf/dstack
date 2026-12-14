@@ -1,9 +1,10 @@
-"""Create/kill Direct-Origin deployments (preflight → dstack apply_plan → URL)."""
+"""Create/kill Direct-Origin deployments (preflight → host-agent container → URL)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from types import SimpleNamespace
 from typing import List, Optional
@@ -12,14 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dstack._internal.core.models.direct_endpoints import (
-    DirectEndpointState,
     DirectOriginDeploymentCreateRequest,
     DirectOriginDeploymentInfo,
     DirectOriginDeploymentKillResponse,
     DirectOriginDeploymentStatus,
     DirectOriginMachineStatus,
 )
-from dstack._internal.core.models.runs import ApplyRunPlanInput, RunSpec, RunStatus
 from dstack._internal.server.db import get_session_ctx
 from dstack._internal.server.models import (
     DirectEndpointDnsModel,
@@ -27,15 +26,14 @@ from dstack._internal.server.models import (
     DirectOriginDeploymentModel,
     DirectOriginMachineModel,
     ProjectModel,
-    RunModel,
     UserModel,
 )
-from dstack._internal.server.services import users as users_services
-from dstack._internal.server.services.direct_endpoints.activation import teardown_endpoint_infra
-from dstack._internal.server.services.direct_endpoints.apply_config import (
-    load_service_configuration_from_apply_yaml,
-    parse_apply_yaml,
+from dstack._internal.server.services.direct_endpoints.activation import (
+    activate_bound_endpoint,
+    teardown_endpoint_infra,
 )
+from dstack._internal.server.services.direct_endpoints.allocation import allocate_direct_endpoint
+from dstack._internal.server.services.direct_endpoints.apply_config import extract_image_and_port
 from dstack._internal.server.services.direct_endpoints.artifact_store import get_artifact_store
 from dstack._internal.server.services.direct_endpoints.deploy_profiles import (
     get_profile,
@@ -46,32 +44,32 @@ from dstack._internal.server.services.direct_endpoints.errors import (
     DirectOriginError,
 )
 from dstack._internal.server.services.direct_endpoints.lifecycle import (
+    bind_direct_endpoint,
     force_release_direct_endpoint,
-)
-from dstack._internal.server.services.direct_endpoints.machine_fleet_link import (
-    ensure_machine_fleet_link_or_error,
-    link_machine_to_fleet_instance,
 )
 from dstack._internal.server.services.direct_endpoints.machines import (
     _get_pem,
     connect_machine,
     get_machine,
+    resolve_agent_client_for_machine,
+)
+from dstack._internal.server.services.direct_endpoints.port_allocator import (
+    allocate_host_port,
+    parse_published_host_ports_from_inventory,
 )
 from dstack._internal.server.services.direct_endpoints.preflight import (
     append_deployment_log,
     get_deployment_logs_text,
     run_preflight_on_machine,
 )
-from dstack._internal.server.services.runs import apply_plan, stop_runs
 from dstack._internal.utils.common import get_current_datetime, run_async
 
 logger = logging.getLogger(__name__)
 
-DEPLOY_ACTIVE_TIMEOUT_SECONDS = 600
-DEPLOY_POLL_INTERVAL_SECONDS = 3
-
 # Keep strong refs so asyncio tasks are not GC'd before completion.
 _background_deploy_tasks: set[asyncio.Task] = set()
+
+_CONTAINER_NAME_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
 
 def serialize_deployment(dep: DirectOriginDeploymentModel) -> DirectOriginDeploymentInfo:
@@ -85,6 +83,9 @@ def serialize_deployment(dep: DirectOriginDeploymentModel) -> DirectOriginDeploy
         endpoint_id=dep.endpoint_id,
         public_url=dep.public_url,
         hostname=dep.hostname,
+        container_id=dep.container_id,
+        host_port=dep.host_port,
+        private_target=dep.private_target,
         preflight_exit_code=dep.preflight_exit_code,
         error=dep.error,
         created_at=dep.created_at,
@@ -116,6 +117,19 @@ async def list_deployments(
     return list(result.scalars().all())
 
 
+def _container_name_for_deployment(
+    *,
+    run_name: Optional[str],
+    deployment_id: uuid.UUID,
+) -> str:
+    raw = (run_name or f"dep-{deployment_id.hex[:12]}").strip().lower()
+    cleaned = _CONTAINER_NAME_RE.sub("-", raw).strip("-.")
+    if not cleaned:
+        cleaned = f"dep-{deployment_id.hex[:12]}"
+    # Docker name max ~63; keep prefix stable.
+    return cleaned[:63]
+
+
 async def create_deployment(
     session: AsyncSession,
     user: UserModel,
@@ -125,8 +139,9 @@ async def create_deployment(
     """
     Validate inputs, persist a PENDING deployment, and start background work.
 
-    Background job: preflight → parse profile apply_yaml → ``runs.apply_plan``
-    (same path as ``dstack apply``) → wait ACTIVE. Poll ``GET .../deployments/{id}``.
+    Background job: preflight → allocate unique Direct-Origin hostname →
+    host-agent container start on a unique loopback port → Caddy + CF DNS.
+    Concurrent deploys on one machine do not use fleet blocks.
     """
     profile = await get_profile(session, project, body.profile_id)
     if not get_profile_apply_yaml(profile).strip():
@@ -138,19 +153,26 @@ async def create_deployment(
         raise DirectOriginError(
             f"Machine {body.machine_id} is not ready for deploy (status={machine.status})"
         )
-    await ensure_machine_fleet_link_or_error(session, project, machine)
-    await link_machine_to_fleet_instance(session, project, machine)
 
     if not profile.preflight_script_path or not get_artifact_store().exists(
         profile.preflight_script_path
     ):
         raise DirectOriginError("Profile has no preflight script stored")
 
+    # Ensure control tunnel is reachable before accepting the deploy.
+    conn = await connect_machine(session, project, machine.machine_id)
+    await session.refresh(machine)
+    if conn.control_tunnel != "up":
+        raise DirectOriginError(
+            f"machine control tunnel not up after connect ({conn.control_tunnel})"
+        )
+
     dep = DirectOriginDeploymentModel(
         id=uuid.uuid4(),
         project_id=project.id,
         profile_id=profile.id,
         machine_id=machine.machine_id,
+        run_name=body.run_name,
         status=DirectOriginDeploymentStatus.PENDING.value,
         created_at=get_current_datetime(),
         updated_at=get_current_datetime(),
@@ -196,7 +218,7 @@ async def _run_deployment_job(
     project_id: uuid.UUID,
     run_name: Optional[str],
 ) -> None:
-    """Background: preflight → apply_plan (CLI apply cycle) → wait ACTIVE."""
+    """Background: preflight → allocate URL → start container → activate."""
     try:
         async with get_session_ctx() as session:
             project = await session.get(ProjectModel, project_id)
@@ -245,109 +267,131 @@ async def _run_deployment_job(
             dep.status = DirectOriginDeploymentStatus.DEPLOYING.value
             dep.updated_at = get_current_datetime()
             await session.commit()
-            await session.refresh(user)
             await session.refresh(profile)
             await session.refresh(machine)
-
-            if not user.ssh_public_key:
-                await users_services.refresh_ssh_key(session=session, actor=user)
-                await session.refresh(user)
 
             apply_yaml = get_profile_apply_yaml(profile)
             if not apply_yaml.strip():
                 raise DirectOriginError("profile apply_yaml is empty")
+            image, container_port = extract_image_and_port(apply_yaml)
 
-            if machine.direct_origin_capable:
-                conn = await connect_machine(session, project, machine.machine_id)
-                await session.refresh(machine)
-                if conn.control_tunnel != "up":
-                    raise DirectOriginError(
-                        f"machine control tunnel not up after connect ({conn.control_tunnel})"
-                    )
+            conn = await connect_machine(session, project, machine.machine_id)
+            await session.refresh(machine)
+            if conn.control_tunnel != "up":
+                raise DirectOriginError(
+                    f"machine control tunnel not up after connect ({conn.control_tunnel})"
+                )
 
-            service_cfg = load_service_configuration_from_apply_yaml(
-                apply_yaml,
-                run_name=run_name,
-                fleet_name=machine.linked_fleet_name,
+            agent, _agent_url = await resolve_agent_client_for_machine(
+                session, machine.machine_id
             )
-            stop_names: set[str] = set()
-            if run_name:
-                stop_names.add(run_name)
-            if service_cfg.name:
-                stop_names.add(service_cfg.name)
+            if agent is None:
+                raise DirectOriginError(
+                    f"host-agent unavailable for machine {machine.machine_id}"
+                )
+
+            inventory_busy: set[int] = set()
             try:
-                yaml_name = parse_apply_yaml(apply_yaml).get("name")
-                if isinstance(yaml_name, str) and yaml_name.strip():
-                    stop_names.add(yaml_name.strip())
-            except DirectOriginError:
-                pass
-            for name in stop_names:
-                try:
-                    await stop_runs(
-                        session=session,
-                        user=user,
-                        project=project,
-                        runs_names=[name],
-                        abort=True,
-                    )
-                except Exception:
-                    pass
-            if stop_names:
-                await session.commit()
-                await asyncio.sleep(12)
-            # Same RunSpec shape the CLI builds for `dstack apply` (no synthetic config).
-            run_spec = RunSpec(
-                run_name=service_cfg.name,
-                configuration=service_cfg,
-                configuration_path=f"direct_origin/{profile.name}.dstack.yml",
-                ssh_key_pub=user.ssh_public_key or "",
+                inv = await agent.list_containers()
+                inventory_busy = parse_published_host_ports_from_inventory(
+                    inv.get("containers") or []
+                )
+            except Exception:
+                logger.warning(
+                    "could not list containers for port allocation on %s",
+                    machine.machine_id,
+                    exc_info=True,
+                )
+
+            host_port = await allocate_host_port(
+                session,
+                machine_id=machine.machine_id,
+                project_id=project.id,
+                extra_busy=inventory_busy,
             )
-            run = await apply_plan(
-                session=session,
-                user=user,
-                project=project,
-                plan=ApplyRunPlanInput(run_spec=run_spec),
-                force=True,
+
+            ep = await allocate_direct_endpoint(
+                session,
+                project,
+                deployment_session_id=deployment_id,
+                machine_id=machine.machine_id,
+                owner_kind="managed_container",
             )
+            await session.flush()
+
+            container_name = _container_name_for_deployment(
+                run_name=run_name or dep.run_name,
+                deployment_id=deployment_id,
+            )
+            start_result = await agent.start_container(
+                name=container_name,
+                image=image,
+                container_port=container_port,
+                host_port=host_port,
+                labels={
+                    "dstack.deployment_id": str(deployment_id),
+                    "dstack.endpoint_id": str(ep.id),
+                    "dstack.machine_id": machine.machine_id,
+                },
+            )
+            if not start_result.get("ok", True):
+                raise DirectOriginError(
+                    start_result.get("error") or "host-agent container start failed"
+                )
+            container_id = str(start_result.get("container_id") or "")
+            private_target = str(
+                start_result.get("private_target") or f"127.0.0.1:{host_port}"
+            )
+
+            origin_ip = machine.public_ipv4
+            if not origin_ip:
+                raise DirectOriginError("machine has no public_ipv4 for Direct-Origin DNS")
+
+            await bind_direct_endpoint(
+                session,
+                project,
+                endpoint_id=ep.id,
+                expected_generation=ep.generation,
+                private_http_target=private_target,
+                machine_id=machine.machine_id,
+                origin_ip=origin_ip,
+                readiness_path="/",
+            )
+            await session.commit()
+
+            await activate_bound_endpoint(
+                session,
+                project,
+                ep.id,
+                agent_client=agent,
+                skip_public_verify=False,
+            )
+            await session.commit()
+
+            ep = await session.get(DirectEndpointModel, ep.id)
+            assert ep is not None
 
             dep = await get_deployment(session, project, deployment_id)
-            dep.run_name = run.run_spec.run_name
-            dep.run_id = run.id
+            dep.run_name = container_name
+            dep.container_id = container_id or None
+            dep.host_port = host_port
+            dep.private_target = private_target
+            dep.endpoint_id = ep.id
+            dep.hostname = ep.hostname
+            dep.public_url = f"https://{ep.hostname}/"
+            dep.status = DirectOriginDeploymentStatus.ACTIVE.value
+            dep.error = None
             dep.updated_at = get_current_datetime()
             await append_deployment_log(
                 session,
                 deployment_id=dep.id,
                 phase="deploy",
-                body=f"applied run {dep.run_name} id={dep.run_id} (dstack apply_plan)",
+                body=(
+                    f"started container name={container_name} id={container_id} "
+                    f"target={private_target} url={dep.public_url}"
+                ),
                 chunk_index=0,
             )
-            await session.commit()
-            run_id = dep.run_id
-            submitted_run_name = dep.run_name
-
-        public_url, endpoint_id, hostname = await _wait_for_active_endpoint(
-            project_id=project_id,
-            run_id=run_id,
-        )
-
-        async with get_session_ctx() as session:
-            project = await session.get(ProjectModel, project_id)
-            assert project is not None
-            dep = await get_deployment(session, project, deployment_id)
-            if public_url:
-                dep.status = DirectOriginDeploymentStatus.ACTIVE.value
-                dep.public_url = public_url
-                dep.endpoint_id = endpoint_id
-                dep.hostname = hostname
-                dep.error = None
-            else:
-                dep.status = DirectOriginDeploymentStatus.FAILED.value
-                dep.error = (
-                    "timed out waiting for Direct-Origin endpoint to become ACTIVE "
-                    f"(run={submitted_run_name})"
-                )
-                dep.finished_at = get_current_datetime()
-            dep.updated_at = get_current_datetime()
             await session.commit()
     except Exception as e:
         logger.exception("background deploy failed for %s", deployment_id)
@@ -357,6 +401,37 @@ async def _run_deployment_job(
                 if project is None:
                     return
                 dep = await get_deployment(session, project, deployment_id)
+                # Best-effort cleanup of a half-started container.
+                if dep.run_name or dep.container_id:
+                    try:
+                        agent, _ = await resolve_agent_client_for_machine(
+                            session, dep.machine_id
+                        )
+                        if agent is not None:
+                            await agent.stop_container(
+                                name=dep.run_name,
+                                container_id=dep.container_id,
+                            )
+                    except Exception:
+                        logger.warning(
+                            "cleanup stop_container failed for %s",
+                            deployment_id,
+                            exc_info=True,
+                        )
+                if dep.endpoint_id is not None:
+                    try:
+                        await force_release_direct_endpoint(
+                            session,
+                            project,
+                            endpoint_id=dep.endpoint_id,
+                            reason="deploy_failed",
+                        )
+                    except Exception:
+                        logger.warning(
+                            "cleanup force_release failed for %s",
+                            deployment_id,
+                            exc_info=True,
+                        )
                 dep.status = DirectOriginDeploymentStatus.FAILED.value
                 dep.error = str(e)
                 dep.updated_at = get_current_datetime()
@@ -371,59 +446,13 @@ async def _run_deployment_job(
             )
 
 
-async def _wait_for_active_endpoint(
-    *,
-    project_id: uuid.UUID,
-    run_id: Optional[uuid.UUID],
-) -> tuple[Optional[str], Optional[uuid.UUID], Optional[str]]:
-    """
-    Poll until Direct-Origin endpoint is ACTIVE.
-
-    Raises DirectOriginError early if the underlying run reaches a terminal
-    failure status so deploy does not wait the full timeout.
-    """
-    if run_id is None:
-        return None, None, None
-
-    deadline = asyncio.get_event_loop().time() + DEPLOY_ACTIVE_TIMEOUT_SECONDS
-    while asyncio.get_event_loop().time() < deadline:
-        async with get_session_ctx() as session:
-            result = await session.execute(
-                select(DirectEndpointModel).where(
-                    DirectEndpointModel.project_id == project_id,
-                    DirectEndpointModel.owner_run_id == run_id,
-                    DirectEndpointModel.state == DirectEndpointState.ACTIVE.value,
-                )
-            )
-            ep = result.scalar_one_or_none()
-            if ep is not None:
-                return f"https://{ep.hostname}/", ep.id, ep.hostname
-
-            run = await session.get(RunModel, run_id)
-            if run is not None:
-                status = RunStatus(run.status)
-                if status in RunStatus.finished_statuses():
-                    if status != RunStatus.DONE:
-                        raw_reason = run.termination_reason
-                        reason = (
-                            raw_reason.value
-                            if hasattr(raw_reason, "value")
-                            else (raw_reason or status.value)
-                        )
-                        raise DirectOriginError(
-                            f"run {run.run_name} finished as {status.value}"
-                            f" ({reason}) before Direct-Origin became ACTIVE"
-                        )
-        await asyncio.sleep(DEPLOY_POLL_INTERVAL_SECONDS)
-    return None, None, None
-
-
 async def kill_deployment(
     session: AsyncSession,
     user: UserModel,
     project: ProjectModel,
     deployment_id: uuid.UUID,
 ) -> DirectOriginDeploymentKillResponse:
+    del user  # reserved for auth parity with other project APIs
     dep = await get_deployment(session, project, deployment_id)
     if dep.status == DirectOriginDeploymentStatus.KILLED.value:
         return DirectOriginDeploymentKillResponse(
@@ -443,25 +472,26 @@ async def kill_deployment(
     route_removed = False
     errors: list[str] = []
 
-    if dep.run_name:
-        try:
-            await stop_runs(
-                session=session,
-                user=user,
-                project=project,
-                runs_names=[dep.run_name],
-                abort=False,
+    # Stop managed container via host-agent (fleet/apply path no longer used).
+    try:
+        agent, _ = await resolve_agent_client_for_machine(session, dep.machine_id)
+        if agent is None:
+            errors.append("host-agent unavailable to stop container")
+        else:
+            await agent.stop_container(
+                name=dep.run_name,
+                container_id=dep.container_id,
             )
             run_stopped = True
-        except Exception as e:
-            errors.append(f"stop_run: {e}")
+    except Exception as e:
+        errors.append(f"stop_container: {e}")
 
     endpoint_id = dep.endpoint_id
-    if endpoint_id is None and dep.run_id is not None:
+    if endpoint_id is None and dep.id is not None:
         result = await session.execute(
             select(DirectEndpointModel).where(
                 DirectEndpointModel.project_id == project.id,
-                DirectEndpointModel.owner_run_id == dep.run_id,
+                DirectEndpointModel.deployment_session_id == dep.id,
             )
         )
         ep = result.scalar_one_or_none()
@@ -517,7 +547,7 @@ async def kill_deployment(
         deployment_id=dep.id,
         phase="kill",
         body=(
-            f"run_stopped={run_stopped} dns_freed={dns_freed} "
+            f"container_stopped={run_stopped} dns_freed={dns_freed} "
             f"route_removed={route_removed} errors={errors}"
         ),
         chunk_index=0,

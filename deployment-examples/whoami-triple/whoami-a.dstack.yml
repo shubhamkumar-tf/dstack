@@ -1,0 +1,33 @@
+type: service
+name: whoami-a
+image: whoami-poc:local
+entrypoint: /whoami
+user: root
+port: 80
+auth: false
+gateway: false
+replicas: 1
+fleets: [e2e-ssh-fleet]
+resources:
+  cpu: x86:1..
+  memory: 512MB..
+  disk: 10GB..
+  gpu: 0..
+probes:
+  - type: http
+    url: /
+    interval: 30s
+direct_endpoints:
+  enabled: true
+  mode: per-replica
+  domain: winsli.com
+  auth:
+    mode: application
+  health:
+    local_interval_seconds: 30
+    public_interval_seconds: 60
+    failure_threshold: 3
+  lifecycle:
+    preserve_hostname: true
+    release_on_session_end: true
+    quarantine_seconds: 600
